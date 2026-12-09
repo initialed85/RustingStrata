@@ -545,6 +545,20 @@ impl GpuModel<'_> {
         Ok((logits, reused))
     }
 
+    /// Whether a parked state can be restored as the state at a token count *other* than its own (`unpark_clipped`).
+    ///
+    /// Its KV rows are positions, so the first n of them are exactly the rows n tokens produced. Nothing else in it is:
+    /// `slot()` holds the DeltaNet conv and recurrent matrices, the draft head's hidden state, and the PLE and QSA
+    /// rings, each a summary of *all* m tokens. Sliced, they would claim to be the state at n while having read tokens
+    /// the prompt no longer contains - and a cache-hit counter cannot see that; logits can. So a state that carries any
+    /// of them is never clipped, and a request that would need a clip prefills what it is missing instead.
+    ///
+    /// A recurrent snapshot taken at the clip point would make this correct; slicing the end-of-state snapshot cannot,
+    /// which is why `rollback` keeps snapshots of its own (`nsnap`) rather than rewinding a saved state.
+    pub(super) fn clip_safe(p: &Parked) -> bool {
+        !p.parts.iter().any(|c| c.slot.iter().any(|b| !b.is_empty()))
+    }
+
     /// The start of `prefill_cached`: return to the longest state (saved, stashed or parked) that `tokens[..keep]`
     /// continues, and return its length.
     pub(super) fn cache_begin(&mut self, tokens: &[u32], keep: usize) -> anyhow::Result<usize> {
@@ -575,7 +589,10 @@ impl GpuModel<'_> {
         // follows takes it back). One parked by another conversation is left for that conversation's own prompt.
         let best = self.parked.iter().enumerate().filter(|(_, p)| p.owner == own && self.parked_fits(p))
             .map(|(i, p)| (i, p.ids.iter().zip(&tokens[..keep]).take_while(|(a, b)| a == b).count()))
-            .filter(|&(_, n)| n > 0).max_by_key(|&(_, n)| n)
+            .filter(|&(_, n)| n > 0)
+            // A clip is only as sound as the state it restores: see `clip_safe`.
+            .filter(|&(i, n)| n == self.parked[i].ids.len() || Self::clip_safe(&self.parked[i]))
+            .max_by_key(|&(_, n)| n)
             .filter(|&(_, n)| n > stashed && !(extends && n <= hit));
         let reused = if let Some((i, n)) = best {
             // A state the prompt repeats only in part stays parked: the rows this prompt did not take still start the

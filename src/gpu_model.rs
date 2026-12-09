@@ -2523,7 +2523,11 @@ impl<'a> GpuModel<'a> {
             .map_or(0, |s| if keys.starts_with(&s.3) { s.3.len() } else { 0 });
         let extends = hit > 0 && hit >= stashed && self.saved_owner == own && keys.starts_with(&self.saved_ids);
         let best = self.parked.iter().filter(|p| p.owner == own && self.parked_fits(p))
-            .map(|p| p.ids.iter().zip(keys.iter()).take_while(|(a, b)| a == b).count()).filter(|&n| n > 0).max()
+            // `cache_begin` refuses to clip a state that carries recurrent state, so this refuses the same spans: an
+            // over-reported prefix here skips re-encoding an image whose rows the restore will not have.
+            .map(|p| (p, p.ids.iter().zip(keys.iter()).take_while(|(a, b)| a == b).count()))
+            .filter(|(p, n)| *n == p.ids.len() || GpuModel::clip_safe(p))
+            .map(|(_, n)| n).filter(|&n| n > 0).max()
             .filter(|&n| n > stashed && !(extends && n <= hit));
         if let Some(n) = best { n } else if extends { hit } else { stashed }
     }
