@@ -562,6 +562,14 @@ impl GpuModel<'_> {
         crate::detail!("cache_begin: keep {keep} of {} windowed {win} | saved {hit} (owner {} vs {own}) | stash {stashed} (owner {} vs {own}) | parked {} {:?}",
             tokens.len(), self.saved_owner, self.sys_owner, self.parked.len(),
             self.parked.iter().map(|p| (p.owner, p.ids.len())).collect::<Vec<_>>());
+        // Why a parked state was passed over: its owner, its length, how many tokens of it this prompt repeats from
+        // the start, and whether its copies fit this model's buffers. A state that matches this prompt in full but
+        // does not fit is the one case a longer prompt cannot work around; a short `matched` is a different story.
+        if !self.parked.is_empty() {
+            crate::detail!("cache_begin: parked (owner, len, matched, fits) {:?}", self.parked.iter()
+                .map(|p| (p.owner, p.ids.len(), p.ids.iter().zip(&tokens[..keep]).take_while(|(a, b)| a == b).count(), self.parked_fits(p)))
+                .collect::<Vec<_>>());
+        }
         // The longest parked state this prompt continues and whose buffers this prompt's shape still fits (an image
         // prompt leaves the head aside, so a state parked with it is skipped, not dropped: the text prompt that
         // follows takes it back). One parked by another conversation is left for that conversation's own prompt.
