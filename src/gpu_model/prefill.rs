@@ -573,12 +573,16 @@ impl GpuModel<'_> {
         // The longest parked state this prompt continues and whose buffers this prompt's shape still fits (an image
         // prompt leaves the head aside, so a state parked with it is skipped, not dropped: the text prompt that
         // follows takes it back). One parked by another conversation is left for that conversation's own prompt.
-        let best = self.parked.iter().enumerate().filter(|(_, p)| p.owner == own && tokens[..keep].starts_with(&p.ids) && self.parked_fits(p))
-            .max_by_key(|(_, p)| p.ids.len()).map(|(i, p)| (i, p.ids.len()))
+        let best = self.parked.iter().enumerate().filter(|(_, p)| p.owner == own && self.parked_fits(p))
+            .map(|(i, p)| (i, p.ids.iter().zip(&tokens[..keep]).take_while(|(a, b)| a == b).count()))
+            .filter(|&(_, n)| n > 0).max_by_key(|&(_, n)| n)
             .filter(|&(_, n)| n > stashed && !(extends && n <= hit));
         let reused = if let Some((i, n)) = best {
-            let copy = self.parked[i].sys.then(|| self.parked[i].clone());
-            self.unpark(i)?;
+            // A state the prompt repeats only in part stays parked: the rows this prompt did not take still start the
+            // conversation it belongs to, and a later prompt that repeats more of it can take them.
+            let part = self.parked[i].ids.len() > n;
+            let copy = (self.parked[i].sys || part).then(|| self.parked[i].clone());
+            self.unpark_clipped(i, n)?;
             if let Some(c) = copy { self.insert_parked(c); }
             n
         } else if extends {

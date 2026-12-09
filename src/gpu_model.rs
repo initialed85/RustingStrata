@@ -1848,17 +1848,20 @@ impl<'a> GpuModel<'a> {
         while let Some(q) = p { q.sys = None; p = q.next.as_deref_mut(); }
     }
 
-    /// Whether `parts` fits this model's buffers for a state of `n` tokens. `unpark` enforces this before it copies
-    /// anything; the selection asks it first, so a state that does not fit is skipped and left parked for a prompt
-    /// whose shape does fit, instead of being chosen and failing the whole request.
-    fn parts_fit(&self, parts: &[PartCopy], n: usize) -> bool {
+    /// Whether `parts` fits this model's buffers, `rows` being one token's worth (the copies hold one row per token of
+    /// the state they came from). `unpark` enforces this before it copies anything; the selection asks it first, so a
+    /// state that does not fit is skipped and left parked for a prompt whose shape does fit, instead of being chosen and
+    /// failing the whole request. A copy of a longer state fits: only its row width has to match, which is what lets
+    /// `unpark_clipped` take the first rows of a state the prompt stops short of.
+    fn parts_fit(&self, parts: &[PartCopy], rows: usize) -> bool {
         if parts.len() != self.parts().count() { return false }
         let mut q = self.parts();
         parts.iter().all(|c| {
             let Some(m) = q.next() else { return false };
             let (slot, kv) = (m.slot(), m.kv_bufs());
             slot.len() == c.slot.len() && slot.iter().zip(&c.slot).all(|(b, d)| b.len() == d.len())
-                && kv.len() == c.kv.len() && kv.iter().zip(&c.kv).all(|((b, r), d)| d.len() == b.len() / r * n)
+                && kv.len() == c.kv.len() && kv.iter().zip(&c.kv).all(|((b, r), d)| rows > 0
+                    && d.len() % rows == 0 && d.len() / rows == b.len() / r)
         })
     }
 
@@ -2519,8 +2522,8 @@ impl<'a> GpuModel<'a> {
         let stashed = self.sys.as_ref().filter(|_| self.sys_owner == own)
             .map_or(0, |s| if keys.starts_with(&s.3) { s.3.len() } else { 0 });
         let extends = hit > 0 && hit >= stashed && self.saved_owner == own && keys.starts_with(&self.saved_ids);
-        let best = self.parked.iter().filter(|p| p.owner == own && keys.starts_with(&p.ids) && self.parked_fits(p))
-            .map(|p| p.ids.len()).max()
+        let best = self.parked.iter().filter(|p| p.owner == own && self.parked_fits(p))
+            .map(|p| p.ids.iter().zip(keys.iter()).take_while(|(a, b)| a == b).count()).filter(|&n| n > 0).max()
             .filter(|&n| n > stashed && !(extends && n <= hit));
         if let Some(n) = best { n } else if extends { hit } else { stashed }
     }
@@ -3137,20 +3140,32 @@ impl<'a> GpuModel<'a> {
 
     /// Make parked state `i` the saved state and return to it; the saved state is parked in its place.
     fn unpark(&mut self, i: usize) -> anyhow::Result<()> {
+        let n = self.parked.get(i).map_or(0, |p| p.ids.len());
+        self.unpark_clipped(i, n)
+    }
+
+    /// `unpark`, taking only the first `n` tokens of parked state `i` (1 <= n <= its length). A copy holds one KV row per
+    /// token of the state it came from, so the rows a shorter prompt needs are its first rows: a conversation that is
+    /// rewritten to end sooner (a compaction, a truncated transcript) repeats the rows the longer state already holds.
+    /// The state is consumed, as `unpark` consumes one; the caller keeps a copy when it wants it left parked.
+    fn unpark_clipped(&mut self, i: usize, n: usize) -> anyhow::Result<()> {
         let p = self.parked.remove(i);
+        let m = p.ids.len();
+        ensure!(n > 0 && n <= m, "unpark: {n} of {m} tokens");
         self.park()?;
-        self.kv_need(self.cur, p.ids.len())?;
+        self.kv_need(self.cur, n)?;
         // A slot that never saved has no buffers to take the state yet.
         if self.saved.is_empty() { self.save_state()?; }
         // A state read from a file must fit the buffers it goes to.
-        ensure!(self.parts_fit(&p.parts, p.ids.len()), "saved state does not fit this model's buffers");
+        ensure!(self.parts_fit(&p.parts, m), "saved state does not fit this model's buffers");
+        let ids = p.ids[..n].to_vec();
         let mut q = Some(&mut *self);
         for c in p.parts {
-            let Some(m) = q else { break };
-            for (b, d) in m.slot().iter().zip(&c.slot) { m.gpu.put(d, b, 0)?; }
-            for ((b, _), d) in m.kv_bufs().iter().zip(&c.kv) { m.gpu.put(d, b, 0)?; }
-            (m.saved_pos, m.saved_ple_prev, m.saved_ids, m.saved_owner) = (p.ids.len(), c.ple_prev, p.ids.clone(), p.owner);
-            q = m.next.as_deref_mut();
+            let Some(mo) = q else { break };
+            for (b, d) in mo.slot().iter().zip(&c.slot) { mo.gpu.put(d, b, 0)?; }
+            for ((b, _), d) in mo.kv_bufs().iter().zip(&c.kv) { mo.gpu.put(&d[..d.len() / m * n], b, 0)?; }
+            (mo.saved_pos, mo.saved_ple_prev, mo.saved_ids, mo.saved_owner) = (n, c.ple_prev, ids.clone(), p.owner);
+            q = mo.next.as_deref_mut();
         }
         self.restore_state()
     }
