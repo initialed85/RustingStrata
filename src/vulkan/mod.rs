@@ -1026,6 +1026,24 @@ fn dup_labels() -> &'static Option<Vec<String>> {
     D.get_or_init(|| std::env::var("STRATA_VK_DUP").ok().filter(|v| !v.is_empty()).map(|v| v.split(',').map(String::from).collect()))
 }
 
+/// Spike (decode profile): STRATA_VK_SKIP=label,... records no dispatch for matching kernels (their outputs go stale,
+/// so the text changes), so the tok/s gained measures their cost without the cache reuse a duplicate gets.
+/// "!label,..." skips everything except those.
+fn skip_labels() -> &'static Option<Vec<String>> {
+    static D: std::sync::OnceLock<Option<Vec<String>>> = std::sync::OnceLock::new();
+    D.get_or_init(|| std::env::var("STRATA_VK_SKIP").ok().filter(|v| !v.is_empty()).map(|v| v.split(',').map(String::from).collect()))
+}
+
+/// Whether `l` matches a STRATA_VK_DUP / STRATA_VK_SKIP list: "all", an exact label, or a bare kernel name; a list
+/// whose first entry starts with '!' matches everything except its entries.
+fn label_in(list: &[String], l: &str) -> bool {
+    let m = |x: &str| x == "all" || x == l || (!x.contains(':') && l.split(':').next() == Some(x));
+    match list.first().and_then(|f| f.strip_prefix('!')) {
+        Some(first) => !(m(first) || list[1..].iter().any(|x| m(x))),
+        None => list.iter().any(|x| m(x)),
+    }
+}
+
 trait Arg { fn put(&self, v: &mut Vec<u8>); }
 impl Arg for u64 { fn put(&self, v: &mut Vec<u8>) { v.resize(v.len().next_multiple_of(8), 0); v.extend(self.to_le_bytes()) } }
 impl Arg for f64 { fn put(&self, v: &mut Vec<u8>) { v.resize(v.len().next_multiple_of(8), 0); v.extend(self.to_le_bytes()) } }
@@ -1077,12 +1095,13 @@ impl Vk {
             if st.rec.is_none() { if let Some((qp, names, _)) = &mut st.prof { if names.len() < 32767 {
                 if names.is_empty() { d.cmd_reset_query_pool(cb, *qp, 0, 65536); }
                 d.cmd_write_timestamp(cb, vk::PipelineStageFlags::BOTTOM_OF_PIPE, *qp, 2 * names.len() as u32); } } }
-            d.cmd_dispatch(cb, groups[0] as u32, groups[1] as u32, groups[2] as u32);
+            let skip = skip_labels().as_ref().is_some_and(|sl| label_in(sl, &klabel(name, spec)));
+            if !skip { d.cmd_dispatch(cb, groups[0] as u32, groups[1] as u32, groups[2] as u32); }
             VK_DISPATCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if std::env::var_os("STRATA_VK_COUNT").is_some() || dup_labels().is_some() {
                 let l = klabel(name, spec);
                 if let Some(dl) = dup_labels() {
-                    if dl.iter().any(|x| x == "all" || *x == l || (!x.contains(':') && l.split(':').next() == Some(x.as_str()))) {
+                    if label_in(dl, &l) {
                         self.0.barrier(cb, false);
                         d.cmd_dispatch(cb, groups[0] as u32, groups[1] as u32, groups[2] as u32);
                     }
