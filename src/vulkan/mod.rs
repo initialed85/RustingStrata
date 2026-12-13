@@ -1294,7 +1294,14 @@ impl Vk {
         let sel = SEL.get_or_init(|| std::env::var("STRATA_VK_GEMV_G").ok());  // "0" off; else a list of type names
         if !self.0.apple || x == 0 || nt > 4 || cols % 256 != 0 || sel.as_deref() == Some("0") { return None }
         if let Some(l) = sel { if !l.split(',').any(|n| n == ty.name()) { return None } }
-        match ty { GgmlType::Q8_0 => Some(2), GgmlType::Q6K | GgmlType::Q4K => Some(8), _ => None }
+        match ty { GgmlType::Q8_0 => Some(if self.gemv_g_ks(cols) == 4 { 2 } else { 8 }), GgmlType::Q6K | GgmlType::Q4K => Some(8), _ => None }
+    }
+
+    /// gemv_g's Q8_0 K split (constant 6): 4 subgroups a row for wide rows, 1 for narrow (hc_*_up: 256 columns, 8
+    /// blocks a row). STRATA_VK_G_KS overrides.
+    fn gemv_g_ks(&self, cols: usize) -> u32 {
+        if let Some(k) = std::env::var("STRATA_VK_G_KS").ok().and_then(|v| v.parse().ok()).filter(|k| *k == 1 || *k == 4) { return k }
+        if cols >= 1024 { 4 } else { 1 }
     }
 
     /// Rows a subgroup in gemv_q (its specialization constant 6). Apple GPUs gain from several rows sharing the x
@@ -1638,6 +1645,7 @@ impl Backend for Vk {
             return self.run("gemv_f", &spec, [w.rows.div_ceil(wpb), 1, 1], &[&w.ptr, &x, &y, &(x_stride as u32), &(y_stride as u32), &nc, &(w.rows as u32), &w.scale]);
         }
         if let Some(rpw) = self.gemv_g_rows(w.ty, w.cols, nt, x) {
+            let spec = [&spec[..], &[self.gemv_g_ks(w.cols)]].concat();
             return self.run("gemv_g", &spec, [w.rows.div_ceil(rpw), 1, 1], &[&w.ptr, &x, &y, &0u64, &0u64, &0u64, &(y_stride as u32), &(w.rows as u32), &0u32, &nc, &w.scale, &1.0f32, &(x_stride as u32)]);
         }
         let xq = if xq != 0 { xq } else {
@@ -1657,6 +1665,7 @@ impl Backend for Vk {
         ensure!((1..=crate::cpu_worker::TMAX).contains(&nt), "gemvq2: {nt} inputs (1 to {})", crate::cpu_worker::TMAX);
         let (nc, spec) = (gemv_cols(self.0.llama, a.ty, a.cols)?, [&self.wspec(a.ty)[..], &[nt as u32]].concat());
         if let Some(rpw) = self.gemv_g_rows(a.ty, a.cols, nt, x) {
+            let spec = [&spec[..], &[self.gemv_g_ks(a.cols)]].concat();
             return self.run("gemv_g", &spec, [(a.rows + b.rows).div_ceil(rpw), 1, 1],
                 &[&a.ptr, &x, &ya, &b.ptr, &yb, &0u64, &(a.rows as u32), &(a.rows as u32), &(b.rows as u32), &nc, &a.scale, &b.scale, &(x_stride as u32)]);
         }
@@ -1679,6 +1688,7 @@ impl Backend for Vk {
         ensure!((1..=crate::cpu_worker::TMAX).contains(&nt), "gemv_rows_n: {nt} inputs (1 to {})", crate::cpu_worker::TMAX);
         let (nc, spec) = (gemv_cols(self.0.llama, w.ty, w.cols)?, [&self.wspec(w.ty)[..], &[nt as u32]].concat());
         if let Some(rpw) = self.gemv_g_rows(w.ty, w.cols, nt, x) {
+            let spec = [&spec[..], &[self.gemv_g_ks(w.cols)]].concat();
             return self.run("gemv_g", &spec, [n_rows.div_ceil(rpw), 1, 1], &[&w.ptr, &x, &y, &0u64, &0u64, &ids, &(n_rows as u32), &(n_rows as u32), &0u32, &nc, &w.scale, &1.0f32, &(x_stride as u32)]);
         }
         let xq = if xq != 0 { xq } else {

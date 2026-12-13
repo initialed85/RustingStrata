@@ -23,6 +23,7 @@ layout(constant_id = 1) const uint T = 8;     // ggml type: 8 Q8_0, 12 Q4_K, 14 
 layout(constant_id = 5) const uint NT = 1;    // inputs (1 to 4)
 const uint R = 2;                             // rows a subgroup (Q8_0: rows a workgroup)
 const uint NSG = 4;
+layout(constant_id = 6) const uint KS = 4;     // Q8_0: subgroups a row's blocks split over (4 or 1)
 shared float red[NSG][R][NT];
 
 float h2f(uint h) { return unpackHalf2x16(h).x; }
@@ -32,7 +33,8 @@ int s8(uint v, uint b) { return int(v << (24 - 8 * b)) >> 24; }  // signed byte 
 void rows_q8_0(U16 w, uint wr[R], uint lane, inout float acc[R][NT]) {
     // 4 lanes a 34-byte block (8 values each), 8 blocks a step.
     uint nb = p.cols / 32, ix = lane / 4, il = lane % 4;
-    for (uint ib = gl_SubgroupID * 8 + ix; ib < nb; ib += 8 * NSG) {
+    uint ks = KS == 4 ? gl_SubgroupID : 0;
+    for (uint ib = ks * 8 + ix; ib < nb; ib += 8 * KS) {
         float yl[NT][8];
         [[unroll]] for (uint t = 0; t < NT; t++) [[unroll]] for (uint i = 0; i < 8; i++) yl[t][i] = p.x.v[t * p.xs + ib * 32 + il * 8 + i];
         [[unroll]] for (uint r = 0; r < R; r++) {
@@ -127,7 +129,8 @@ void rows_q4_k(U16 w, uint wr[R], uint lane, inout float acc[R][NT]) {
 
 void main() {
     uint lane = gl_SubgroupInvocationID, tot = p.rows + p.rows2;
-    uint row0 = T == 8 ? gl_WorkGroupID.x * R : (gl_WorkGroupID.x * NSG + gl_SubgroupID) * R;
+    bool kspl = T == 8 && KS == 4;
+    uint row0 = kspl ? gl_WorkGroupID.x * R : (gl_WorkGroupID.x * NSG + gl_SubgroupID) * R;
     if (row0 >= tot) return;
     // Rows of this subgroup; all in the first or all in the second matrix only when rows % R == 0, so each row carries
     // its own base. Past the end: the last row again, not written.
@@ -162,7 +165,7 @@ void main() {
             [[unroll]] for (uint t = 0; t < NT; t++) acc[r][t] = a1[0][t];
         }
     }
-    if (T == 8) {  // the 4 subgroups' partial sums, added in subgroup order
+    if (kspl) {  // the 4 subgroups' partial sums, added in subgroup order
         [[unroll]] for (uint r = 0; r < R; r++) [[unroll]] for (uint t = 0; t < NT; t++) {
             float v = subgroupAdd(acc[r][t]);
             if (lane == 0) red[gl_SubgroupID][r][t] = v;
