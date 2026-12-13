@@ -289,9 +289,12 @@ Both machines ran this branch with k8v4, 131k × 4, `--mtp 0`.
   - refusing to clip a state that carries recurrent state;
   - an import fix.
 
-  They are cherry-picked onto this branch (`08ac830`, `b705e66`, `d589d4d`, `ea14bef`). Two needed hand
-  resolution: `parts_fit` keeps upstream's `slot_lens()` (so a state fits before the slot's buffers exist) with
-  Ed's per-row KV check, and `unpark_clipped` keeps Ed's bounds check plus upstream's stash handling.
+  Only the diagnostics commit is kept on this branch. A review found that the partial-reuse commit installs the
+  parked state's DeltaNet conv/recurrent state, MTP hidden state and PLE/QSA rings whole while labelling them as
+  the state at a shorter position, which would continue from the wrong state on a hybrid model. The "refuse to
+  clip" commit (and its import fix) switched that path off again for every model with recurrent state, so the
+  three together behaved exactly like upstream on Ed's models. All three were dropped (13 Dec), leaving upstream's
+  full-match-only reuse. Partial-prefix reuse on a hybrid needs recurrent-state snapshots at the reuse points.
 - **Tests**:
   - Linux: 348 of 350 lib tests pass. The other two passed once the GPU was free; they had failed only because
     the live server held the VRAM.
