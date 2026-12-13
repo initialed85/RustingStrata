@@ -59,7 +59,7 @@ A key sees and imports only its own states (the owner is the key, as for cached 
 
 | Route | What it does |
 |---|---|
-| `POST /v1/state/prefill` | Body: a chat request (`messages`, `tools`, `reasoning_effort`, ...) or `{"tokens": [...]}`. Prefills without generating, parks the state, returns `id`, `tokens`, `reused`, `bytes`, timings. While every slot is held it waits in the queue (behind the chats queued before it, prefills oldest first) rather than being refused; a client that disconnects while waiting is dropped. `timings.total_ms` includes the wait. |
+| `POST /v1/state/prefill` | Body: a chat request (`messages`, `tools`, `reasoning_effort`, ...) or `{"tokens": [...]}`. Prefills without generating, parks the state, returns `id`, `tokens`, `reused`, `bytes`, timings. While every slot is held it waits in the queue (behind the chats queued before it, prefills oldest first) rather than being refused; a client that disconnects while waiting is dropped. Under `--parallel` `timings.total_ms` includes the wait; with one slot requests are served one at a time and the wait is not timed. |
 | `GET /v1/state` | The parked states: `id`, `tokens`, `bytes`, `owner`, `shared`, plus `cache_ram` and `used`. |
 | `GET /v1/state/{id}` | Streams the state as a file (`application/octet-stream`, `X-Strata-Tokens`). |
 | `POST /v1/state/import` | Body: a state file (`Content-Type: application/octet-stream`). Checks the header and parks the state; no slot is touched. 409 with the reason when refused. Up to 8 GB and an hour per upload with a valid key (other routes keep the 8 MiB / 120 s limits). |
