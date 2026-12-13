@@ -1082,7 +1082,6 @@ impl<'a> GpuModel<'a> {
         // The slots' live state stays in VRAM; more slots than fit would end the load out of memory. A dense model's
         // state may take the VRAM its weights leave (less 512 MB of scratch); an MoE's at most half, so that the other
         // half holds experts. A request past the slots waits for one (`serve_slots`).
-        // ponytail: Vulkan keeps each slot's saved state in VRAM too (no `host_buf`), not counted here.
         let ns = if ns > 1 {
             let lay = &c.layers[range.clone()];
             let per = |kv0: usize| lay.iter().map(|&k| if k == LayerKind::Delta { 4 * ((c.ssm_conv - 1) * channels + nv * c.ssm_dv() * dk) } else { 2 * (gpu.kv_words(kv0 * kv, c.head_dim) + gpu.kv_words_v(kv0 * kv, c.head_dim)) }).sum::<usize>();

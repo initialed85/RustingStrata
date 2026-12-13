@@ -1274,6 +1274,10 @@ impl Backend for Vk {
     /// Unlike `alloc` this takes no margin check: host memory is not VRAM.
     fn alloc_host(&self, bytes: usize) -> anyhow::Result<Buf> { Ok(self.buf(bytes, HOST)?.0) }
 
+    /// The saved state of each `--parallel` slot in host-visible memory (GTT on a discrete card), as HIP and CUDA
+    /// keep it in pinned host memory: without it four 131k slots took ~4 GB of VRAM from the experts.
+    fn host_buf(&self, bytes: usize) -> anyhow::Result<Option<Buf>> { Ok(Some(self.buf(bytes, HOST)?.0)) }
+
     fn htod(&self, src: &[u8], dst: &Buf, off: usize) -> anyhow::Result<()> {
         ensure!(off + src.len() <= dst.len(), "htod: {} bytes at {off} into {}", src.len(), dst.len());
         let mut st = self.0.st();
