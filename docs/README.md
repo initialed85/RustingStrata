@@ -29,3 +29,5 @@ Raw results of single runs:
 - [datacenter-nvidia-results.md](datacenter-nvidia-results.md): A100, A30, L40S and H100 test runs and benchmarks.
 - [qwen4-long-context-results.md](qwen4-long-context-results.md): community run, Qwen4-35B-A3B tool calls and code from
   64K to 512K context on an RTX 4070 Ti 12 GB.
+- [macos-moltenvk-results.md](macos-moltenvk-results.md): spike, Qwen4-35B-A3B on an Apple M2 Max through MoltenVK
+  (what MoltenVK needs, the changes and their speed-ups, against a 9070 XT on HIP and Vulkan).
