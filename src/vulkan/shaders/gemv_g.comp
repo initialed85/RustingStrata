@@ -5,8 +5,10 @@
 // reaches native Metal speed where gemv_q's one row a subgroup, 8 values a lane, stays near a third of it.
 // Not bit-identical to gemv_q: x is not rounded to int8 and the sums run in another order.
 // Same push constants as gemv_q, with x (f32) in place of xq, plus x's row stride. Supports the dual matrix of gemvq2
-// (rows .. rows + rows2 from w2 into y2) and the row ids of gemv_rows. 2 subgroups of 32 a workgroup.
-layout(local_size_x = 64) in;
+// (rows .. rows + rows2 from w2 into y2) and the row ids of gemv_rows. 4 subgroups of 32 a workgroup: Q8_0 splits each
+// row's blocks over the 4 (ggml's NSG 4, R 2 rows a workgroup, summed through shared memory), so a short, wide matrix
+// (hc down_inject, 260 x 8192) still fills the GPU; Q6_K / Q4_K give each subgroup its own R rows.
+layout(local_size_x = 128) in;
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_shader_explicit_arithmetic_types : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
@@ -19,7 +21,9 @@ layout(buffer_reference, std430, buffer_reference_align = 2) buffer U16 { uint16
 layout(push_constant) uniform P { U16 w; F32 x; F32 y; uint64_t w2; uint64_t y2; I32 ids; uint ys; uint rows; uint rows2; uint cols; float sc1; float sc2; uint xs; } p;
 layout(constant_id = 1) const uint T = 8;     // ggml type: 8 Q8_0, 12 Q4_K, 14 Q6_K
 layout(constant_id = 5) const uint NT = 1;    // inputs (1 to 4)
-const uint R = T == 8 ? 4 : 2;                // rows a subgroup
+const uint R = 2;                             // rows a subgroup (Q8_0: rows a workgroup)
+const uint NSG = 4;
+shared float red[NSG][R][NT];
 
 float h2f(uint h) { return unpackHalf2x16(h).x; }
 int s8(uint v, uint b) { return int(v << (24 - 8 * b)) >> 24; }  // signed byte b of v
@@ -28,7 +32,7 @@ int s8(uint v, uint b) { return int(v << (24 - 8 * b)) >> 24; }  // signed byte 
 void rows_q8_0(U16 w, uint wr[R], uint lane, inout float acc[R][NT]) {
     // 4 lanes a 34-byte block (8 values each), 8 blocks a step.
     uint nb = p.cols / 32, ix = lane / 4, il = lane % 4;
-    for (uint ib = ix; ib < nb; ib += 8) {
+    for (uint ib = gl_SubgroupID * 8 + ix; ib < nb; ib += 8 * NSG) {
         float yl[NT][8];
         [[unroll]] for (uint t = 0; t < NT; t++) [[unroll]] for (uint i = 0; i < 8; i++) yl[t][i] = p.x.v[t * p.xs + ib * 32 + il * 8 + i];
         [[unroll]] for (uint r = 0; r < R; r++) {
@@ -123,7 +127,7 @@ void rows_q4_k(U16 w, uint wr[R], uint lane, inout float acc[R][NT]) {
 
 void main() {
     uint lane = gl_SubgroupInvocationID, tot = p.rows + p.rows2;
-    uint row0 = (gl_WorkGroupID.x * 2 + gl_SubgroupID) * R;
+    uint row0 = T == 8 ? gl_WorkGroupID.x * R : (gl_WorkGroupID.x * NSG + gl_SubgroupID) * R;
     if (row0 >= tot) return;
     // Rows of this subgroup; all in the first or all in the second matrix only when rows % R == 0, so each row carries
     // its own base. Past the end: the last row again, not written.
@@ -157,6 +161,24 @@ void main() {
             else rows_q4_k(wb, w1, lane, a1);
             [[unroll]] for (uint t = 0; t < NT; t++) acc[r][t] = a1[0][t];
         }
+    }
+    if (T == 8) {  // the 4 subgroups' partial sums, added in subgroup order
+        [[unroll]] for (uint r = 0; r < R; r++) [[unroll]] for (uint t = 0; t < NT; t++) {
+            float v = subgroupAdd(acc[r][t]);
+            if (lane == 0) red[gl_SubgroupID][r][t] = v;
+        }
+        barrier();
+        if (gl_SubgroupID != 0) return;
+        [[unroll]] for (uint r = 0; r < R; r++) [[unroll]] for (uint t = 0; t < NT; t++)
+            acc[r][t] = ((red[0][r][t] + red[1][r][t]) + red[2][r][t]) + red[3][r][t];
+        [[unroll]] for (uint r = 0; r < R; r++) {
+            if (row0 + r >= tot) break;
+            F32 y = sec[r] ? F32(p.y2) : p.y;
+            uint ys = sec[r] ? p.rows2 : p.ys;
+            float sc = sec[r] ? p.sc2 : p.sc1;
+            [[unroll]] for (uint t = 0; t < NT; t++) if (lane == 0) y.v[t * ys + lr[r]] = acc[r][t] * sc;
+        }
+        return;
     }
     [[unroll]] for (uint r = 0; r < R; r++) {
         if (row0 + r >= tot) break;
