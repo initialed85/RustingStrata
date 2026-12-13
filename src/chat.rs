@@ -820,6 +820,18 @@ impl Template {
         Some(s.strip_suffix(end).unwrap_or(&s).to_string())
     }
 
+    /// What `POST /v1/state/prefill` renders for `msgs`: (the history a later request renders for them, the history
+    /// of a request that adds one user turn, and that request's prompt). A request's reusable prefix is its history
+    /// (`chat` keeps the state after it, and only when its prompt starts with it), so the state parked for `msgs` is
+    /// valid for the part of the first that the second repeats. They differ where the template renders a message by
+    /// what follows it, as Qwen4 drops the reasoning of a reply once a user turn follows (without
+    /// `preserve_thinking`).
+    pub fn handoff_texts(&self, msgs: &[Msg], tools: &[Json], think: bool, preserve: bool) -> (String, String, String) {
+        let mut more = msgs.to_vec();
+        more.push(Msg::new("user", "next"));
+        (self.render(msgs, tools, think, preserve, false), self.render(&more, tools, think, preserve, false), self.render(&more, tools, think, preserve, true))
+    }
+
     /// The text that starts a tool call in a reply.
     pub fn call_tag(&self) -> &'static str { match self { Template::Ds => DS_CALLS, Template::MiniCpm5 => MINICPM5_CALL, _ => TAG } }
 
@@ -1397,6 +1409,52 @@ mod flint_tests {
 #[cfg(test)]
 mod qwen4_tests {
     use super::*;
+
+    /// `/v1/state/prefill` parks the state after a message list's history; a later chat request with the same
+    /// messages and one more user turn reuses it only if its history (and its prompt) start with that text. Holds
+    /// for the shapes a compacted context takes, and fails, as `handoff_texts` says, for a final reply with reasoning:
+    /// the next turn drops that reasoning, so the reusable part ends where that reply's think block starts.
+    #[test]
+    fn qwen4_handoff_prefix_is_the_next_request_prefix() {
+        let tool: Json = serde_json::from_str(r#"{"type":"function","function":{"name":"read","description":"Read a file.","parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}}}"#).unwrap();
+        let tools = [tool_def(&tool).unwrap()];
+        let mut call = Msg::new("assistant", "");
+        call.calls.push(Call { name: "read".into(), args: serde_json::from_str(r#"{"path":"a.rs"}"#).unwrap() });
+        let mut thought = Msg::new("assistant", "Done.");
+        thought.reasoning = Some("it worked".into());
+        let sys = Msg::new("system", "You are a coding agent.");
+        let summary = Msg::new("user", "Summary of the conversation so far: ...");
+        let cases: Vec<(&str, Vec<Msg>)> = vec![
+            ("summary as a user turn", vec![sys.clone(), summary.clone()]),
+            ("summary and an acknowledgement", vec![sys.clone(), summary.clone(), Msg::new("assistant", "Understood.")]),
+            ("a tool round", vec![sys.clone(), summary.clone(), call, Msg::new("tool", "fn main() {}")]),
+            ("system only", vec![sys.clone()]),
+        ];
+        let t = Template::Qwen4 { effort: None };
+        for (name, m) in &cases {
+            for (think, preserve, tl) in [(true, false, &tools[..]), (false, false, &[][..]), (true, true, &tools[..])] {
+                for effort in [None, Some("low")] {
+                    let (t, think) = t.with_effort(effort, Some(think));
+                    let (hist, next_hist, next_prompt) = t.handoff_texts(m, tl, think.unwrap(), preserve);
+                    assert!(next_hist.starts_with(&hist), "{name} (think {think:?}, preserve {preserve}): the next history does not repeat the parked one");
+                    assert!(next_prompt.starts_with(&next_hist), "{name}: the next prompt does not start with its history, so chat would keep nothing");
+                }
+            }
+        }
+        // A final reply with reasoning: kept while it is the last message, dropped once a user turn follows.
+        let m = [sys.clone(), summary.clone(), thought];
+        let (hist, next_hist, _) = t.handoff_texts(&m, &[], true, false);
+        assert!(!next_hist.starts_with(&hist));
+        let common = hist.bytes().zip(next_hist.bytes()).take_while(|(a, b)| a == b).count();
+        assert!(hist[..common].ends_with("<|im_start|>assistant\n<think>"), "{:?}", &hist[..common]);
+        // With preserve_thinking the reasoning stays, and so does the prefix.
+        let (hist, next_hist, _) = t.handoff_texts(&m, &[], true, true);
+        assert!(next_hist.starts_with(&hist));
+        // A different reasoning effort changes the first system line: the prefill must use the effort the chat will.
+        let (hi, _, _) = t.with_effort(Some("high"), None).0.handoff_texts(&m[..2], &[], true, false);
+        let (_, lo, _) = t.with_effort(Some("low"), None).0.handoff_texts(&m[..2], &[], true, false);
+        assert!(!lo.starts_with(&hi));
+    }
     // Expected strings come from rendering the Qwen4-35B-A3B GGUF's chat template with jinja2 (tools/qwen4_ref/render_template.py).
     const SYS_HIGH: &str = "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n";
 

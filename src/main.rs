@@ -3157,8 +3157,16 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                         let k = k.read().unwrap();
                         (k.any() || serve::host_ok(&r.host, &a, &allowed)) && k.who(&r.auth).is_some_and(|w| w.admin)
                     };
+                    // A state file for `POST /v1/state/import` may be GBs over Wi-Fi: with a valid key (and as `local` says)
+                    // it gets `STATE_BODY` and `STATE_TIME`, from when its head arrived.
+                    let end = std::cell::Cell::new(Instant::now() + serve::REQUEST_TIME);
+                    let big = |r: &serve::Request| if r.path.split('?').next() == Some("/v1/state/import") {
+                        let ok = local(r) && k.read().unwrap().who(&r.auth).is_some();
+                        if ok { end.set(Instant::now() + serve::STATE_TIME); }
+                        ok
+                    } else { tools_ok(r) };
                     let q = c.set_write_timeout(Some(Duration::from_secs(30))).map_err(Into::into)
-                        .and_then(|_| serve::read_request_limited(&mut BufReader::new(serve::Deadline::new(&c, Instant::now() + serve::REQUEST_TIME)), max_body, &tools_ok));
+                        .and_then(|_| serve::read_request_limited(&mut BufReader::new(serve::Deadline::shared(&c, &end)), max_body, &big));
                     let reply = |v: serde_json::Value, status: &str| {
                         let b = v.to_string();
                         let _ = write!(&c, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n{cors}\r\n{b}", b.len(), cors = serve::cors(&c));
@@ -5137,8 +5145,110 @@ enum Job {
     Done(usize),
     /// `POST /slots/{id}` (`slot_action`), refused while a request holds the slot.
     Slot { slot: usize, action: String, file: Option<(String, PathBuf)>, owner: u64, back: std::sync::mpsc::Sender<anyhow::Result<serde_json::Value>> },
+    /// `/v1/state/*` (`state_action`), run before the next prefill; a prefill runs in a free slot, with the decoding
+    /// slots' steps between its forwards. `admin`: the key may reach every key's states.
+    State { op: StateOp, owner: u64, admin: bool, back: std::sync::mpsc::Sender<anyhow::Result<serde_json::Value>> },
     /// `POST /v1/vram` (`GpuModel::vram_reserve`), between two decode steps.
     Vram { reserve: Option<usize>, back: std::sync::mpsc::Sender<anyhow::Result<serde_json::Value>> },
+}
+
+/// What a `/v1/state/*` request asks of the model.
+enum StateOp {
+    /// Prefill `ids` (and `next` past them) and park the state after `ids` (`GpuModel::prefill_park_with`).
+    Prefill { ids: Vec<u32>, next: u32 },
+    List,
+    /// Write parked state `id` to `path`.
+    Export { id: String, path: PathBuf },
+    /// Park the state in a state file's bytes.
+    Import { data: Vec<u8> },
+}
+
+/// Run a `/v1/state/*` request on the model (in its current slot, for a prefill) for the key `owner`; a key that is
+/// not `admin` sees only its own states.
+fn state_action(g: &mut GpuModel, op: StateOp, owner: u64, admin: bool, between: &mut dyn FnMut(&mut GpuModel) -> anyhow::Result<()>) -> anyhow::Result<serde_json::Value> {
+    use rusting_strata::gpu_model::state_file::state_id;
+    let t = Instant::now();
+    let ms = || t.elapsed().as_secs_f64() * 1e3;
+    let mine = (!admin).then_some(owner);
+    let mb = |b: usize| b as f64 / 1048576.0;
+    Ok(match op {
+        StateOp::Prefill { ids, next } => {
+            let (reused, bytes) = g.prefill_park_with(&ids, next, owner, between)?;
+            let id = state_id(&ids);
+            say!("state {id}: {} tokens prefilled ({reused} reused) in {:.0} ms, parked ({:.1} MB)", ids.len(), ms(), mb(bytes));
+            json!({"id": id, "tokens": ids.len(), "reused": reused, "bytes": bytes, "timings": {"prefill_ms": ms()}})
+        }
+        StateOp::List => {
+            let states: Vec<_> = g.list_states(mine).into_iter().map(|(id, n, b, o, shared)| json!({"id": id, "tokens": n, "bytes": b, "owner": o, "shared": shared})).collect();
+            let used: usize = states.iter().filter_map(|s| s["bytes"].as_u64()).sum::<u64>() as usize;
+            json!({"states": states, "cache_ram": g.cache_ram, "used": used})
+        }
+        StateOp::Export { id, path } => {
+            let (n, bytes) = g.export_state(&id, mine, &path)?;
+            json!({"id": id, "tokens": n, "bytes": bytes, "timings": {"write_ms": ms()}})
+        }
+        StateOp::Import { data } => {
+            let (id, n, bytes, evicted) = g.import_state(&data, owner)?;
+            say!("state {id}: imported {n} tokens ({:.1} MB) in {:.0} ms, {evicted} parked state(s) evicted", mb(bytes), ms());
+            json!({"id": id, "tokens": n, "bytes": bytes, "evicted": evicted, "timings": {"import_ms": ms()}})
+        }
+    })
+}
+
+/// Send a `/v1/state/*` request to the model: directly with one slot, through the model thread under `--parallel`.
+fn run_state(l: &mut Loaded, op: StateOp, who: &serve::Who) -> anyhow::Result<serde_json::Value> {
+    match &mut l.r {
+        Runner::Gpu(g) => state_action(g, op, who.id, who.admin, &mut |_| Ok(())),
+        Runner::Slot(c) => {
+            let (back, rx) = std::sync::mpsc::channel();
+            c.tx.send(Job::State { op, owner: who.id, admin: who.admin, back }).map_err(|_| anyhow::anyhow!("model gone"))?;
+            rx.recv().map_err(|_| anyhow::anyhow!("model gone"))?
+        }
+        _ => anyhow::bail!("prompt states are not available for this model"),
+    }
+}
+
+/// A temporary state file, removed when dropped.
+struct TempState(PathBuf);
+
+impl TempState {
+    fn new() -> TempState {
+        let t = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+        TempState(std::env::temp_dir().join(format!("rustingstrata-state-{}-{t}.bin", std::process::id())))
+    }
+}
+
+impl Drop for TempState { fn drop(&mut self) { let _ = std::fs::remove_file(&self.0); } }
+
+/// The tokens `POST /v1/state/prefill` parks for its body, and one token past them (see `GpuModel::prefill_park_with`),
+/// with what it found about them. `{"tokens": [...]}` parks exactly those. Otherwise the body is a chat request
+/// (messages, tools, reasoning_effort, ...), rendered as `/v1/chat/completions` renders its history: the tokens are
+/// the part of that history which the same request with one more user turn repeats (`Template::handoff_texts`), so
+/// that request starts from the parked state.
+fn state_prefix(body: &[u8], tok: &Tokenizer, tpl: Template, e: &Engine) -> anyhow::Result<(Vec<u32>, u32, serde_json::Value)> {
+    let v: serde_json::Value = serde_json::from_slice(body).context("the body must be JSON")?;
+    if let Some(t) = v.get("tokens") {
+        let ids: Vec<u32> = t.as_array().context("tokens: an array of token ids")?.iter()
+            .map(|x| x.as_u64().and_then(|n| u32::try_from(n).ok()).context("tokens: token ids are whole numbers")).collect::<anyhow::Result<_>>()?;
+        anyhow::ensure!(!ids.is_empty(), "tokens is empty");
+        let next = *ids.last().unwrap();
+        return Ok((ids, next, json!({})));
+    }
+    let mut req = serve::chat_request(body)?;
+    anyhow::ensure!(req.messages.iter().all(|m| m.images.is_empty()), "image messages cannot be prefilled into a state");
+    req.default_effort(e.reasoning_effort.as_deref());
+    let (tpl, think) = tpl.with_effort(req.reasoning_effort.as_deref(), req.think);
+    let (hist, next_hist, next_prompt) = tpl.handoff_texts(&req.messages, &req.tools, think.unwrap_or(e.think_default), req.preserve_thinking.unwrap_or(e.preserve_thinking));
+    let (a, b, c) = (tok.encode(&hist)?, tok.encode(&next_hist)?, tok.encode(&next_prompt)?);
+    let n = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
+    anyhow::ensure!(n > 0 && n < b.len(), "nothing of this history is repeated by the next request's");
+    anyhow::ensure!(c.starts_with(&b), "this template's prompt does not start with its history: chat requests would reuse nothing");
+    let mut info = json!({"history_tokens": a.len()});
+    if n < a.len() {
+        info["trimmed"] = (a.len() - n).into();
+        info["note"] = "the next request renders the end of this history differently (e.g. a final reply's reasoning, dropped once a user turn follows): only the shared part is parked".into();
+    }
+    Ok((a[..n].to_vec(), b[n], info))
 }
 
 /// Save, restore or erase slot `id`'s cached prompt; answers as llama-server does.
@@ -5255,7 +5365,7 @@ impl Sched {
             match j {
                 Job::Done(s) => { self.held[s] = false; self.tick += 1; self.freed[s] = self.tick; }
                 Job::Step { slot, token, logits, back } => { self.since.get_or_insert_with(Instant::now); self.steps.push((slot, token, logits, back)); }
-                j @ (Job::Slot { .. } | Job::Vram { .. }) => self.slot_jobs.push(j),
+                j @ (Job::Slot { .. } | Job::Vram { .. } | Job::State { .. }) => self.slot_jobs.push(j),
                 c => self.chats.push_back(c),
             }
         }
@@ -5363,7 +5473,38 @@ impl Serving {
                             let _ = back.send(if busy { Err(anyhow::anyhow!("slot {slot} is busy with a request")) } else { slot_action(g, slot, &action, file, owner) });
                         }
                         Job::Vram { reserve, back } => { let _ = back.send(g.vram_reserve(reserve)); }
-                        _ => unreachable!("only slot and vram jobs are queued here"),
+                        // A prefill takes the free slot whose saved state the prefix extends the furthest, else the least
+                        // recently used one, as a chat does; the decoding slots step between its forwards.
+                        Job::State { op: op @ StateOp::Prefill { .. }, owner, admin, back } => {
+                            let StateOp::Prefill { ids, .. } = &op else { unreachable!() };
+                            let pick = (0..n).filter(|&i| !s.held[i]).max_by_key(|&i| {
+                                let (sv, o) = g.slot_saved(i);
+                                (if o == owner && ids.starts_with(sv) { sv.len() } else { 0 }, std::cmp::Reverse(s.freed[i]))
+                            });
+                            let r = match pick {
+                                None => Err(anyhow::anyhow!("every slot is busy with a request; try again")),
+                                Some(sl) => {
+                                    g.use_slot(sl);
+                                    let mut t0 = Instant::now();
+                                    let mut between = |g: &mut GpuModel| {
+                                        let end = Instant::now() + t0.elapsed();
+                                        while s.decoding() > 0 && Instant::now() < end {
+                                            s.take(&jobs, s.wait().min(end.saturating_duration_since(Instant::now())));
+                                            if s.ready() { s.run(g); }
+                                        }
+                                        t0 = Instant::now();
+                                        Ok(())
+                                    };
+                                    let r = state_action(g, op, owner, admin, &mut between);
+                                    s.tick += 1;
+                                    s.freed[sl] = s.tick;
+                                    r
+                                }
+                            };
+                            let _ = back.send(r);
+                        }
+                        Job::State { op, owner, admin, back } => { let _ = back.send(state_action(g, op, owner, admin, &mut |_| Ok(()))); }
+                        _ => unreachable!("only slot, vram and state jobs are queued here"),
                     }
                 }
                 // Prefill between decode steps, in the free slot whose saved state the prompt extends the furthest, else
@@ -5860,12 +6001,14 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
     if !keys.any() && !serve::host_ok(&host, &s.addr, &s.allowed_hosts) { return send(&mut w, "403 Forbidden", json!({"error": {"message": "bad Host header: name this host with --allowed-hosts, or set --api-key", "type": "forbidden"}})); }
     // `/api/unload` also takes a form post or an empty body (a chat server's slash command), but only with a key:
     // without one, any web page could send that request from the browser of the person who runs the server.
-    if method == "POST" && !json && !(matches!(route, "/api/unload" | "/v1/models/unload" | "/models/unload") && keys.any() && (form || body.is_empty())) {
+    if method == "POST" && !json && !(matches!(route, "/api/unload" | "/v1/models/unload" | "/models/unload") && keys.any() && (form || body.is_empty()))
+        && !(route == "/v1/state/import" && keys.any()) {
         return send(&mut w, "415 Unsupported Media Type", json!({"error": {"message": "Content-Type must be application/json", "type": "invalid_request_error"}}));
     }
     let Some(who) = keys.who(&auth) else { return send(&mut w, "401 Unauthorized", json!({"error": {"message": "missing or wrong API key", "type": "invalid_api_key"}})) };
     // Customer keys may not load models, download files or read the server's stats.
-    if !who.admin && !matches!(route, "/v1/chat/completions" | "/v1/messages" | "/v1/messages/count_tokens" | "/v1/models" | "/tokenize" | "/detokenize") {
+    // `/v1/state/*` too: a key's states are its own (`owner`), as its cached prompts are.
+    if !who.admin && !matches!(route, "/v1/chat/completions" | "/v1/messages" | "/v1/messages/count_tokens" | "/v1/models" | "/tokenize" | "/detokenize") && !route.starts_with("/v1/state") {
         return send(&mut w, "403 Forbidden", json!({"error": {"message": "this key may use only /v1/chat/completions, /v1/messages (and count_tokens), /v1/models, /tokenize and /detokenize", "type": "permission_error"}}));
     }
     match (method.as_str(), route) {
@@ -5972,6 +6115,100 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                 _ => return send(&mut w, "501 Not Implemented", json!({"error": {"message": "slot save and restore are not available for this model", "type": "not_supported_error"}})),
             };
             match res { Ok(v) => send(&mut w, "200 OK", v), Err(err) => bad(&mut w, format!("{err:#}")) }
+        }
+        // KV-state handoff: prefill a prefix and park it, list, download, import (and push to another server) the
+        // parked states (`state_action`).
+        ("POST", "/v1/state/prefill") => {
+            let Some(l) = l else { return send(&mut w, "503 Service Unavailable", json!({"error": {"message": "no model loaded", "type": "server_error"}})) };
+            let t = Instant::now();
+            let (ids, next, mut info) = match state_prefix(&body, l.tok, l.tpl, e) {
+                Ok(x) => x,
+                Err(err) => return send(&mut w, "400 Bad Request", json!({"error": {"message": format!("{err:#}"), "type": "invalid_request_error"}})),
+            };
+            let tok_ms = t.elapsed().as_secs_f64() * 1e3;
+            say!("request: POST /v1/state/prefill key={} prompt={} tok", if who.name.is_empty() { "open" } else { &who.name }, ids.len());
+            match run_state(l, StateOp::Prefill { ids, next }, &who) {
+                Ok(mut v) => {
+                    if let Some(o) = info.as_object_mut() { for (k, x) in std::mem::take(o) { v[k] = x; } }
+                    v["timings"]["tokenize_ms"] = tok_ms.into();
+                    v["timings"]["total_ms"] = (t.elapsed().as_secs_f64() * 1e3).into();
+                    info = v;
+                    send(&mut w, "200 OK", info)
+                }
+                Err(err) => send(&mut w, "400 Bad Request", json!({"error": {"message": format!("{err:#}"), "type": "invalid_request_error"}})),
+            }
+        }
+        ("GET", "/v1/state") => {
+            let Some(l) = l else { return send(&mut w, "503 Service Unavailable", json!({"error": {"message": "no model loaded", "type": "server_error"}})) };
+            match run_state(l, StateOp::List, &who) {
+                Ok(v) => send(&mut w, "200 OK", v),
+                Err(err) => send(&mut w, "400 Bad Request", json!({"error": {"message": format!("{err:#}"), "type": "invalid_request_error"}})),
+            }
+        }
+        ("POST", "/v1/state/import") => {
+            let Some(l) = l else { return send(&mut w, "503 Service Unavailable", json!({"error": {"message": "no model loaded", "type": "server_error"}})) };
+            if body.is_empty() { return send(&mut w, "400 Bad Request", json!({"error": {"message": "send the state file as the body (Content-Type: application/octet-stream)", "type": "invalid_request_error"}})); }
+            let (n, t) = (body.len(), Instant::now());
+            match run_state(l, StateOp::Import { data: body }, &who) {
+                Ok(mut v) => { v["received_bytes"] = n.into(); v["timings"]["total_ms"] = (t.elapsed().as_secs_f64() * 1e3).into(); send(&mut w, "200 OK", v) }
+                // 409: the file is fine but does not belong to this server (another model, KV types or build).
+                Err(err) => { say!("state import refused: {err:#}"); send(&mut w, "409 Conflict", json!({"error": {"message": format!("{err:#}"), "type": "invalid_request_error"}})) }
+            }
+        }
+        ("GET" | "POST", r) if r.starts_with("/v1/state/") => {
+            let Some(l) = l else { return send(&mut w, "503 Service Unavailable", json!({"error": {"message": "no model loaded", "type": "server_error"}})) };
+            let rest = &r["/v1/state/".len()..];
+            let (id, push) = match (method.as_str(), rest.strip_suffix("/push")) { ("POST", Some(id)) => (id, true), ("GET", None) => (rest, false), _ => ("", false) };
+            if id.len() != 16 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return send(&mut w, "404 Not Found", json!({"error": {"message": format!("no route {method} {r} (state ids are 16 hex digits)"), "type": "not_found"}}));
+            }
+            // The push target, before any work.
+            let target = if push {
+                let v: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+                let Some(to) = v["to"].as_str().map(|s| s.trim_end_matches('/').to_string()) else {
+                    return send(&mut w, "400 Bad Request", json!({"error": {"message": "push needs {\"to\": \"http://host:port\", \"api_key\": \"...\"}", "type": "invalid_request_error"}}));
+                };
+                Some((to, v["api_key"].as_str().unwrap_or_default().to_string()))
+            } else { None };
+            let tmp = TempState::new();
+            let t = Instant::now();
+            let v = match run_state(l, StateOp::Export { id: id.to_string(), path: tmp.0.clone() }, &who) {
+                Ok(v) => v,
+                Err(err) => return send(&mut w, "404 Not Found", json!({"error": {"message": format!("{err:#}"), "type": "not_found"}})),
+            };
+            let export_ms = t.elapsed().as_secs_f64() * 1e3;
+            let Some((to, key)) = target else {
+                let f = std::fs::File::open(&tmp.0)?;
+                let len = f.metadata()?.len();
+                write!(w, "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {len}\r\nContent-Disposition: attachment; filename=\"{id}.strata\"\r\nX-Strata-Tokens: {}\r\nCache-Control: no-store\r\nConnection: close\r\n{cors}\r\n",
+                    v["tokens"], cors = serve::cors(&w))?;
+                let t = Instant::now();
+                std::io::copy(&mut std::io::BufReader::with_capacity(8 << 20, f), &mut w)?;
+                say!("state {id}: sent {:.1} MB in {:.1} s", len as f64 / 1048576.0, t.elapsed().as_secs_f64());
+                return Ok(());
+            };
+            // Push: the file goes to the other server's import as the body.
+            let len = std::fs::metadata(&tmp.0)?.len();
+            let t = Instant::now();
+            let agent: ureq::Agent = ureq::Agent::config_builder().timeout_connect(Some(Duration::from_secs(15))).http_status_as_error(false).build().into();
+            let res = std::fs::File::open(&tmp.0).map_err(anyhow::Error::from).and_then(|f| {
+                let mut q = agent.post(format!("{to}/v1/state/import")).header("Content-Type", "application/octet-stream");
+                if !key.is_empty() { q = q.header("Authorization", format!("Bearer {key}")); }
+                let mut resp = q.send(f)?;
+                let status = resp.status().as_u16();
+                let body = resp.body_mut().read_to_string()?;
+                Ok((status, serde_json::from_str::<serde_json::Value>(&body).unwrap_or(json!(body))))
+            });
+            let secs = t.elapsed().as_secs_f64();
+            match res {
+                Ok((status, remote)) => {
+                    say!("state {id}: pushed {:.1} MB to {to} in {secs:.1} s ({:.1} MB/s), answered {status}", len as f64 / 1048576.0, len as f64 / 1048576.0 / secs);
+                    let ok = status == 200;
+                    send(&mut w, if ok { "200 OK" } else { "502 Bad Gateway" }, json!({"id": id, "tokens": v["tokens"], "bytes": len, "to": to, "status": status, "remote": remote,
+                        "timings": {"export_ms": export_ms, "transfer_ms": secs * 1e3, "mb_per_s": len as f64 / 1048576.0 / secs}}))
+                }
+                Err(err) => send(&mut w, "502 Bad Gateway", json!({"error": {"message": format!("push to {to}: {err:#}"), "type": "server_error"}})),
+            }
         }
         // Give expert-cache VRAM to another program, or take it back (`GpuModel::vram_reserve`).
         ("POST", "/v1/vram") => {

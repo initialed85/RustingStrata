@@ -108,6 +108,7 @@ pub fn read_request_limited(r: &mut impl BufRead, max_body: usize, big: &dyn Fn(
     let max: usize = match q.path.split('?').next().unwrap_or_default() {
         "/api/chat" if q.method == "POST" && big(&q) => max_body.max(256 << 20),
         "/api/sandbox/file" if q.method == "POST" && big(&q) => max_body.max(48 << 20),
+        "/v1/state/import" if q.method == "POST" && big(&q) => max_body.max(STATE_BODY),
         _ => max_body,
     };
     // Never sized up front: memory follows the bytes that arrive, not the size the client claims. A short body is
@@ -181,17 +182,28 @@ pub const REQUEST_TIME: std::time::Duration = std::time::Duration::from_secs(120
 /// A connection read until `end`, which the accept loop sets `REQUEST_TIME` ahead (the error names that limit). Each
 /// read still waits at most 30 s for the next byte, but that alone let a client that sends a byte every 29 s hold its
 /// connection, and a place in `--max-waiting`, for as long as it liked.
-pub struct Deadline<'a> { c: &'a std::net::TcpStream, end: std::time::Instant }
+pub struct Deadline<'a> { c: &'a std::net::TcpStream, end: DeadlineEnd<'a> }
+
+enum DeadlineEnd<'a> { Fixed(std::time::Instant), Shared(&'a std::cell::Cell<std::time::Instant>) }
 
 impl<'a> Deadline<'a> {
-    pub fn new(c: &'a std::net::TcpStream, end: std::time::Instant) -> Self { Deadline { c, end } }
+    pub fn new(c: &'a std::net::TcpStream, end: std::time::Instant) -> Self { Deadline { c, end: DeadlineEnd::Fixed(end) } }
+    /// `end` is shared with the accept loop, which moves it for a body it lets take longer (`STATE_TIME`).
+    pub fn shared(c: &'a std::net::TcpStream, end: &'a std::cell::Cell<std::time::Instant>) -> Self { Deadline { c, end: DeadlineEnd::Shared(end) } }
 }
+
+/// How long a state file sent to `POST /v1/state/import` may take to arrive: a GB over a slow Wi-Fi link.
+pub const STATE_TIME: std::time::Duration = std::time::Duration::from_secs(3600);
+
+/// The largest state file `POST /v1/state/import` takes (a 131k-token k8v4 state is about 3 GB).
+pub const STATE_BODY: usize = 8 << 30;
 
 impl Read for Deadline<'_> {
     fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
         use std::io::{Error, ErrorKind};
-        let late = || Error::new(ErrorKind::TimedOut, format!("the request did not arrive within {} s", REQUEST_TIME.as_secs()));
-        let left = self.end.saturating_duration_since(std::time::Instant::now());
+        let late = || Error::new(ErrorKind::TimedOut, "the request did not arrive in the time allowed (120 s; an import an hour)");
+        let end = match &self.end { DeadlineEnd::Fixed(t) => *t, DeadlineEnd::Shared(c) => c.get() };
+        let left = end.saturating_duration_since(std::time::Instant::now());
         // `set_read_timeout` refuses a zero duration.
         if left.is_zero() { return Err(late()); }
         let wait = left.min(std::time::Duration::from_secs(30));
