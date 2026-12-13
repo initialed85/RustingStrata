@@ -1021,7 +1021,7 @@ pub(crate) static VK_KCOUNT: std::sync::LazyLock<Mutex<std::collections::HashMap
 
 /// Spike (decode profile): a kernel's label, its name plus the weight type for the weight kernels ("gemv_q:Q4_K").
 fn klabel(name: &str, spec: &[u32]) -> String {
-    let weight = matches!(name, "gemv_q" | "gemv_qf" | "gemv_f" | "moe_gemv_q" | "moe_gemv_f" | "moe_down_combine" | "dequant" | "gemm_f" | "gemm_f_dp" | "gemmi_dp");
+    let weight = matches!(name, "gemv_q" | "gemv_g" | "gemv_qf" | "gemv_f" | "moe_gemv_q" | "moe_gemv_f" | "moe_down_combine" | "dequant" | "gemm_f" | "gemm_f_dp" | "gemmi_dp");
     match spec.get(1).and_then(|&id| GgmlType::from_u32(id).ok()) {
         Some(t) if weight => format!("{name}:{}", t.name()),
         _ => name.to_string(),
@@ -1300,7 +1300,8 @@ impl Vk {
     fn gemv_rows_sg(&self, rows: usize) -> u32 {
         if let Some(r) = std::env::var("STRATA_VK_GEMV_ROWS").ok().and_then(|v| v.parse::<u32>().ok()).filter(|r| (1..=8).contains(r)) { return r }
         if !self.0.apple { return 1 }
-        if rows >= 2048 { 4 } else if rows >= 512 { 2 } else { 1 }
+        let _ = rows;
+        1  // measured in a real decode on the M2: ROWS 4/2 ran 11% slower than 1, so it stays opt-in
     }
 }
 

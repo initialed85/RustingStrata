@@ -66,6 +66,22 @@ fn main() -> anyhow::Result<()> {
         g.sync()?;
         let mut out = vec![0u8; rows * 4];
         g.dtoh(&y, 0, &mut out)?;
+        // CPU reference on 64 rows (f64 sums of the dequantized row times x).
+        let rb = ty.row_bytes(cols as u64);
+        let mut err = 0f64;
+        let mut rms = 0f64;
+        let mut refs = vec![];
+        for i in 0..64usize {
+            let rw = (i * 2654435761usize) % rows;
+            let mut d = vec![0f32; cols];
+            rusting_strata::quant::dequant_row(ty, &wv[rw * rb..(rw + 1) * rb], &mut d);
+            let want: f64 = d.iter().zip(&xv[..cols]).map(|(a, b)| *a as f64 * *b as f64).sum();
+            let got = f32::from_le_bytes(out[rw * 4..rw * 4 + 4].try_into().unwrap()) as f64;
+            rms += want * want;
+            refs.push((want, got));
+        }
+        let rms = (rms / 64.0).sqrt();
+        for (want, got) in refs { err = err.max((got - want).abs() / want.abs().max(rms)) }
         let reps = (200_000_000 / wv.len()).clamp(20, 2000);
         let mut best = f64::MAX;
         for _ in 0..3 {
@@ -75,7 +91,7 @@ fn main() -> anyhow::Result<()> {
             best = best.min(t0.elapsed().as_secs_f64() / reps as f64);
         }
         modeled += best * per_tok as f64;
-        println!("{label:34} {:>6} {rows:>6}x{cols:<5} {:>8.1} us {:>6.0} GB/s  x{per_tok:<3} hash {:016x}",
+        println!("{label:34} {:>6} {rows:>6}x{cols:<5} {:>8.1} us {:>6.0} GB/s  x{per_tok:<3} hash {:016x} err {err:.1e}",
             ty.name(), best * 1e6, wv.len() as f64 / best / 1e9, fnv(&out));
     }
     println!("modeled Q8_0 + Q6_K a token: {:.2} ms", modeled * 1e3);
