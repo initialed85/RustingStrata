@@ -31,6 +31,17 @@ Estimated whole-model speed, with Metal kernels ported from Strata's GLSL plus g
   Metal backend removes most of it. Profile an M2 token before committing to Metal.
 - **Upkeep**: [section 8](#8-what-maintaining-a-metal-backend-involves).
 
+**Measured M2 decode profile ([section 9](#9-where-an-m2-decode-token-goes-measured-same-day)).**
+
+- **The 35.5 ms M2 token is 97% GPU time**: 22.5 ms of mat-vec, plus 11.9 ms of about 1,150 small,
+  latency-bound kernels (norms, elementwise, routing).
+- **Host and MoltenVK add only about 1 ms.**
+- **Most of the decode gain is available in GLSL.** Fixing the mat-vec layouts and fusing the small kernels gives
+  about 54 tok/s.
+- **A Metal host with hand-written hot kernels (SPIRV-Cross hybrid) reaches about 61 tok/s**, and full Metal about 66.
+  That revises the Metal decode estimate below to about 60–66 on the M2.
+- **Where B/C really pay off: prefill (2–3×), startup and memory.**
+
 Effort: an MVP that decodes only would take about 3–4 weeks. Reaching parity (prefill, MoE, MTP, tests) would take
 about 8–12 weeks for one person. The largest ongoing cost is maintenance: Strata would have a fourth set of kernels.
 
@@ -562,9 +573,108 @@ The cost of that route: a SPIRV-Cross step in the build, and generated MSL that 
   hand-written hot paths, and Apple-only numerics behind an option. A small first PR could be the scaffold plus the
   `memory.rs` fix for macOS. The MoltenVK portability changes on this branch are a natural earlier PR.
 
+## 9. Where an M2 decode token goes (measured, same day)
+
+Setup: Ed's M2 Max (38-core, 64 GB) running this branch (`fefb04d`), MoltenVK with
+`MVK_CONFIG_USE_METAL_ARGUMENT_BUFFERS=0`. The workload is `generate` with k8v4, one slot, `--mtp 0`, greedy, a
+17-token prompt and 200 generated tokens. All 10,240 experts were on the GPU, so the CPU-expert path did nothing
+("experts on the CPU: 0.0%"). Baseline: **28.2 tok/s, 35.5 ms a token**. Raw numbers are in
+[`results-m2max-decode-profile.txt`](../spike/metal-bench/results-m2max-decode-profile.txt).
+
+Three methods, which agree with each other:
+
+1. **Metal System Trace** (`xctrace`, headless).
+   - Each token is one 34.3–35.1 ms compute command buffer (the recorded decode graph), plus three tiny ones (13, 5 and
+     6 µs) and a host gap of about 1.6 ms.
+   - **The GPU is busy 94–97% of the time.** The token is GPU-bound.
+   - The CPU samples during decode: about 1 ms a token in `vkQueueSubmit` (MoltenVK re-encoding the 1,700 recorded
+     dispatches), about 0.1 ms in the PLE n-gram table lookups, and little else.
+2. **Dispatch counts** (`STRATA_VK_COUNT`, new per-kernel labels): **1,700 dispatches and 1,469 barriers a token.**
+   That is 392 Q8_0 mat-vecs, 366 `rms_norm`, 243 `quant_xq`, 242 hyper-connection ops, 102 `gemv_f`, 80 `swiglu_q`,
+   80 MoE expert kernels, 40 `moe_route`, 90 DeltaNet, 60 attention/QSA, and 5 others.
+3. **Skip-dispatch A/B** (`STRATA_VK_SKIP`, new). Matching dispatches are not recorded; their outputs go stale, but the
+   timing holds. The tok/s gained is the class's GPU time, including its share of dispatch-to-dispatch latency.
+   - Duplicate-dispatch A/B (`STRATA_VK_DUP`) agreed on the small classes. It under-reads the mat-vecs, because a second
+     read of the same weights can hit the system-level cache.
+   - The classes add up: 22.5 + 11.9 + 0.3 = 34.7 of 35.5 ms. The 0.8 ms left over matches the MoltenVK encode time
+     seen in the CPU samples.
+
+| Where | ms a token | Share | Notes |
+|---|---:|---:|---|
+| **GPU mat-vec** | **22.5** | 63% | |
+| Q8_0 dense (`gemv_q`, 392 dispatches) | 10.2 | 29% | 1.86 GB, so **182 GB/s** in the model (46% of 400) |
+| MoE experts (`moe_gemv_q` IQ3_S/IQ4_XS gate/up, `moe_down_combine` Q4_K) | 7.5 | 21% | 0.51 GB, so **68 GB/s** (17%) |
+| Q6_K output | 3.8 | 11% | 0.42 GB, so 109 GB/s |
+| `gemv_f` (F32 router, BF16 QSA indexer and PLE) | 1.0 | 3% | |
+| **GPU, everything else** | **11.9** | 33% | about 1,150 small dispatches |
+| norms / elementwise (`rms_norm`, `quant_xq`, `swiglu_q`, `hc_mix`/`hc_silu`/`hc_write`) | 7.4 | 21% | 850 dispatches, **8.7 µs each**. Each reduction runs as 1–4 workgroups on a 38-core GPU, so latency, not bytes, sets the time |
+| MoE routing (`moe_route`) | 1.4 | 4% | 40 single-workgroup dispatches |
+| DeltaNet (`deltanet`, `conv_silu`, `norm_gate`) | 0.8 | 2% | |
+| Attention + QSA + RoPE | 0.1 | <1% | context under 250 tokens here; it grows with context (earlier runs: −3% from 2.3k to 9.3k) |
+| other (argmax, PLE block, interactions) | 2.2 | 6% | |
+| **Host** | **~1.1** | 3% | the loop alone is 0.32 ms (`skip all`: 3,150 tok/s); MoltenVK's per-token re-encode is about 0.8–1 ms; PLE lookups ≈ 0.1 ms; sampling is on the GPU (`argmax_rows`); the expert mailbox is idle |
+
+Gaps between dispatches cannot be separated from kernel time with this method, but they can be bounded. A dependent
+tiny dispatch costs 2.6 µs on native Metal on this M2 and about 3.6 µs through MoltenVK (from `metal-bench`). So about
+4–6 ms of the 34 GPU ms is dispatch latency, spread over all classes and concentrated in the small ones. Any route
+pays that unless it cuts the dispatch count (fusion) or overlaps independent dispatches.
+
+**Side findings:**
+- MoltenVK translates every SPIR-V module to MSL at each launch. That is about **6 s of pipeline compiles** before the
+  first token, plus about 2.5 s copying weights into device memory.
+- The float-activation `gemv_qf` that was harmless on the M3 is **3–5× slower than `gemv_q` on the M2** (26–115 GB/s).
+  That confirms section 4: an M3 kernel result does not transfer to the M2.
+- On the M2, the GLSL port of ggml's Q4_K layout runs at 173–309 GB/s against 195–368 for native Metal, so about
+  0.85–0.9× native, against 88–100 for today's `gemv_q`. M2 `metal-bench` outputs are in
+  [`results-m2max*.txt`](../spike/metal-bench/).
+
+### What each route would buy on the M2
+
+The breakdown settles the question. **The token is GPU-kernel time; host and MoltenVK overhead is about 1 ms.** So the
+decode gains come from kernels, wherever they are written. Estimates per token:
+
+| Route | Mat-vec | Small kernels | Host | Token | tok/s |
+|---|---:|---:|---:|---:|---:|
+| Today | 22.5 | 11.9 | 1.1 | 35.5 | 28 |
+| **A**: ggml layout for every quant type and the MoE kernels, in GLSL | 12.4 | 11.9 | 1.1 | 25.4 | **39** |
+| **A+**: A, plus fused, wider norm/elementwise kernels in GLSL (half the dispatches, multi-workgroup reductions) | 12.4 | ~5 | 1.1 | ~18.5 | **~54** |
+| **B**: SPIRV-Cross hybrid (native Metal host, translated GLSL, hand-written MSL mat-vec/GEMM/attention), with A+'s fused GLSL | 10.8 | ~5 | 0.5 | ~16.3 | **~61** |
+| **C**: full Metal (everything hand-written, concurrent dispatch where independent) | 10.8 | ~4 | 0.4 | ~15.2 | **~66** |
+
+How the rows are built:
+
+- **Mat-vec targets.** Each quant type's bytes a token at its measured M2 rate:
+  - Native Metal: Q8_0 at about 330 GB/s (the in-model matrices are smaller than the bench's 102 MB);
+    IQ3_S/IQ4_XS/Q4_K expert rates from `metal-bench`, plus routing overhead, so about 2.8 ms for the experts; Q6_K at
+    about 300 GB/s.
+  - GLSL: native × 1.15, the measured Q4_K ratio.
+  - Only Q4_K has been ported to GLSL so far; IQ3_S (grid table), IQ4_XS, Q6_K and Q8_0 in the same layout are
+    extrapolation.
+- **Small kernels.** Fusing them (rms_norm + quant_xq, the hyper-connection read/mix/write chain, swiglu + quant) and
+  running reductions across more workgroups is ordinary shader work. It is available in GLSL (A+), and B inherits it as
+  translated code. C gains a bit more from native dispatch (2.6 against 3.6 µs) and concurrent encoders.
+- **What B adds**:
+  - Translated kernels perform as today, since MoltenVK already runs SPIRV-Cross output.
+  - Native mat-vec at about 1.15× the GLSL speed.
+  - About 0.6 ms of MoltenVK encode removed.
+  - **`simdgroup_matrix` prefill (2–3×)**, which no Vulkan route can reach on Apple because MoltenVK exposes no
+    cooperative matrices.
+  - Seconds off startup, from Metal's shader cache and no-copy weights.
+
+**What this means:**
+
+1. **Decode: most of the gain is available without a new backend.** A+ takes the M2 from 28 to about 54 tok/s. It is
+   1–2 weeks of shader work for the quant layouts and about another week for the fused small kernels. It helps every
+   Vulkan user, and it serves upstream's "Vulkan as fast as CUDA" roadmap item.
+2. **B/C add only 15–25% more decode** on top of A+, for 2–3 months of work. Their real case is prefill (2–3×),
+   startup, and memory (no second copy of the weights). For a compactor that restores a slot and then generates, decode
+   matters more than prefill. For re-prefilling long prompts, B's GEMM is the lever.
+3. **The headline Metal decode estimate is revised** from 65–80 to **about 60–66 tok/s** on the M2. The measured
+   small-kernel time (12 ms, mostly latency-bound norms) was larger than section 3 assumed.
+
 ## Follow-ups to run later
 
-**M2 Max data point** (when the M2 is free, on `edwardbeech@192.168.137.111`; needs `brew install molten-vk
+**M2 Max data point** (done on 13 Dec, see `results-m2max*.txt` and section 9; to rerun when the M2 is free, on `edwardbeech@192.168.137.111`; needs `brew install molten-vk
 vulkan-loader` already there). The run takes about 30 s and needs about 2.5 GB:
 
 ```bash
@@ -581,13 +691,13 @@ What to compare against this Mac:
 - Dispatch overhead.
 - That KV parity is still 0 bytes.
 
-**M2 mat-vec variants** (the cheaper test; same checkout, after the build above, about 1 minute):
+**M2 mat-vec variants** (done, section 9; the cheaper test; same checkout, after the build above, about 1 minute):
 
 ```bash
 for m in 0 1 2; do STRATA_VK_GEMV_F=$m ./target/release/metal-bench --matvec | tee results-m2max-matvec-mode$m.txt; done
 ```
 
-**M2 decode profile** (the deciding measurement, section 7). Run the MoltenVK server as in macos-moltenvk-results.md,
+**M2 decode profile** (done, section 9, with `xctrace` headless plus `STRATA_VK_SKIP` A/B; the deciding measurement from section 7). Run the MoltenVK server as in macos-moltenvk-results.md,
 one greedy request, and while it decodes:
 
 ```bash

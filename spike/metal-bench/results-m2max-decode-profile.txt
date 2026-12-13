@@ -1,0 +1,33 @@
+M2 Max (38-core, 64 GB), macOS 26.6, MoltenVK 1.4.2, MVK_CONFIG_USE_METAL_ARGUMENT_BUFFERS=0
+rustingstrata generate, Qwen4-35B-A3B-UD-Q3_K_XL, --backend vulkan --k q8 --v q4 --ctx 8192 --mtp 0, 1 slot, greedy,
+17-token prompt, 200 generated tokens; all 10240 experts on the GPU ("experts on the CPU: 0.0%").
+Build: metal-backend-feasibility fefb04d (2f68b44 + spike commits + profile hooks).
+
+== Dispatches per decode token (STRATA_VK_COUNT=1 STRATA_NO_GRAPH=1): 1700 dispatches, 1469 barriers
+gemv_q:Q8_0=392 rms_norm=366 quant_xq=243 hc_mix=81 hc_silu=81 gemv_f:F32=80 hc_write=80 swiglu_q=80 moe_route=40
+moe_down_combine:Q4_K=40 conv_silu=30 deltanet=30 norm_gate=30 moe_gemv_q:IQ3_S=24 gemv_f:BF16=22 moe_gemv_q:IQ4_XS=16
+attn_decode=10 attn_merge=10 qsa_pool=10 rope_neox=10 qsa_score=10 qsa_select=10 argmax_rows=2 ple_gate=1 gemv_q:Q6_K=1 ple_conv=1
+
+== Skip-dispatch A/B (STRATA_VK_SKIP; outputs go stale, timing only)
+skip-base:  gen 200 tok 28.17 tok/s   (35.50 ms/token)
+skip-all:   gen 200 tok 3149.57 tok/s (0.32 ms/token: host loop with no GPU work)
+skip-q8:    39.59 tok/s  gemv_q:Q8_0
+skip-moe:   35.73 tok/s  moe_gemv_q + moe_down_combine
+skip-q6:    31.58 tok/s  gemv_q:Q6_K (output)
+skip-gemvf: 28.95 tok/s  gemv_f (F32 router, BF16 indexer/PLE)
+skip-small: 42.33 tok/s  everything except the four mat-vec classes above
+skip-elem:  35.60 tok/s  rms_norm, quant_xq, swiglu_q, hc_mix, hc_silu, hc_write
+skip-dnet:  28.80 tok/s  deltanet, conv_silu, norm_gate
+skip-attn:  28.26 tok/s  attn_decode, attn_merge, qsa_pool, qsa_score, qsa_select, rope_neox (context < 250)
+skip-route: 29.29 tok/s  moe_route
+
+== Duplicate-dispatch A/B (STRATA_VK_DUP; a second read of the same weights can hit the SLC, so a lower bound)
+base 27.29 / 27.87, all 15.31, q8 21.90, moe_down_combine 25.51, moe_gemv_q 25.21, Q6_K+argmax+ple 24.91,
+rms_norm 26.82, hc 26.88; quant_xq, gemv_f, swiglu_q, moe_route, DeltaNet, attention within noise (27.0-27.8)
+
+== Metal System Trace (xctrace, steady decode, 10 s)
+Per token: one ~34.3-35.1 ms compute command buffer (the decode graph, 1700 dispatches), plus three tiny ones
+(13 us dispatch, 5 us copy, 6 us update); a ~1.6 ms host gap between tokens. GPU busy 937-975 ms of every second.
+Main-thread CPU samples while decoding: ~28 ms/s in Inner::submit (MoltenVK encoding the graph, ~1 ms a token),
+2-4 ms/s in the PLE (n-gram table) path, ~1 ms/s other. Startup: ~6 s of SPIR-V -> MSL pipeline compiles
+(MVK_spirv_cross) and ~2.5 s of weight memcpy before the first token.
