@@ -3158,7 +3158,7 @@ impl<'a> GpuModel<'a> {
             ensure!(len <= file_len, "truncated or corrupt");
             ensure!(len == want, "buffer {what}: {len} bytes, the header says {want}");
             let mut b = vec![0u8; len];
-            r.read_exact(&mut b)?;
+            r.read_exact(&mut b).map_err(|_| anyhow::anyhow!("state file cut off in buffer {what}"))?;
             Ok(b)
         };
         r.read_exact(&mut u4)?;

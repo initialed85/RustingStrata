@@ -114,8 +114,7 @@ pub fn write_header(w: &mut impl std::io::Write, h: &Header) -> anyhow::Result<(
 /// Read what `write_header` wrote. Format 1 files are refused here with what to do about them.
 pub fn read_header(r: &mut impl std::io::Read) -> anyhow::Result<Header> {
     let mut magic = [0u8; 8];
-    r.read_exact(&mut magic)?;
-    ensure!(&magic == b"STRATAPC", "not a prompt state file");
+    ensure!(r.read_exact(&mut magic).is_ok() && &magic == b"STRATAPC", "not a prompt state file");
     let mut u4 = [0u8; 4];
     r.read_exact(&mut u4)?;
     let ver = u32::from_le_bytes(u4);
@@ -125,8 +124,8 @@ pub fn read_header(r: &mut impl std::io::Read) -> anyhow::Result<Header> {
     let n = u32::from_le_bytes(u4) as usize;
     ensure!(n <= 16 << 20, "state file header of {n} bytes: corrupt");
     let mut j = vec![0u8; n];
-    r.read_exact(&mut j)?;
-    Ok(serde_json::from_slice(&j)?)
+    r.read_exact(&mut j).map_err(|_| anyhow::anyhow!("state file cut off in its header"))?;
+    serde_json::from_slice(&j).map_err(|e| anyhow::anyhow!("state file header: {e}"))
 }
 
 /// FNV-1a, 64 bits: a hash that is the same on every machine and Rust version (state ids, the weights fingerprint).

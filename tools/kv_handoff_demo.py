@@ -75,13 +75,13 @@ def main():
     ap.add_argument("--key", default="Password1", help="API key of both servers")
     ap.add_argument("--src-key"), ap.add_argument("--dst-key")
     ap.add_argument("--push-to", help="the destination's URL as the source reaches it (default --dst)")
-    ap.add_argument("--chars", type=int, default=90000, help="size of the compacted summary in characters (~25k tokens)")
+    ap.add_argument("--chars", type=int, default=70000, help="size of the compacted summary in characters (~27k tokens of these docs)")
     ap.add_argument("--effort", default="off", help="reasoning_effort for prefill and chat (they must match)")
     ap.add_argument("--max-tokens", type=int, default=60)
     ap.add_argument("--skip-cold", action="store_true")
     a = ap.parse_args()
     sk, dk = a.src_key or a.key, a.dst_key or a.key
-    turn = {"role": "user", "content": "From the summary: which two machines does the MoltenVK results doc compare, and what GPU does each have? One sentence."}
+    turn = {"role": "user", "content": "From the summary: which GPU does the HIP section say the HIP backend targets, and why would someone pick it over Vulkan? Two sentences."}
     out = {}
 
     if not a.skip_cold:
