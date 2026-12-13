@@ -5251,6 +5251,48 @@ fn state_prefix(body: &[u8], tok: &Tokenizer, tpl: Template, e: &Engine) -> anyh
     Ok((a[..n].to_vec(), b[n], info))
 }
 
+/// `GET /v1/state/{id}`: stream the state file at `path` as the response.
+fn send_state_file(w: &mut TcpStream, path: &Path, id: &str, tokens: &serde_json::Value) -> anyhow::Result<()> {
+    let f = std::fs::File::open(path)?;
+    let len = f.metadata()?.len();
+    write!(w, "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {len}\r\nContent-Disposition: attachment; filename=\"{id}.strata\"\r\nX-Strata-Tokens: {tokens}\r\nCache-Control: no-store\r\nConnection: close\r\n{cors}\r\n",
+        cors = serve::cors(w))?;
+    let t = Instant::now();
+    std::io::copy(&mut std::io::BufReader::with_capacity(8 << 20, f), w).context("sending the state")?;
+    say!("state {id}: sent {:.1} MB in {:.1} s", len as f64 / 1048576.0, t.elapsed().as_secs_f64());
+    Ok(())
+}
+
+/// `POST /v1/state/{id}/push`: send the state file at `path` to `to`'s `POST /v1/state/import` and answer with what
+/// it said.
+fn push_state_file(w: &mut TcpStream, path: &Path, id: &str, tokens: &serde_json::Value, to: &str, key: &str, export_ms: f64) -> anyhow::Result<()> {
+    let reply = |w: &mut TcpStream, status: &str, v: serde_json::Value| -> anyhow::Result<()> {
+        let b = v.to_string();
+        Ok(write!(w, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n{cors}\r\n{b}", b.len(), cors = serve::cors(w))?)
+    };
+    let len = std::fs::metadata(path)?.len();
+    let t = Instant::now();
+    let agent: ureq::Agent = ureq::Agent::config_builder().timeout_connect(Some(Duration::from_secs(15))).http_status_as_error(false).build().into();
+    let res = std::fs::File::open(path).map_err(anyhow::Error::from).and_then(|f| {
+        let mut q = agent.post(format!("{to}/v1/state/import")).header("Content-Type", "application/octet-stream");
+        if !key.is_empty() { q = q.header("Authorization", format!("Bearer {key}")); }
+        let mut resp = q.send(f)?;
+        let status = resp.status().as_u16();
+        let body = resp.body_mut().read_to_string()?;
+        Ok((status, serde_json::from_str::<serde_json::Value>(&body).unwrap_or(json!(body))))
+    });
+    let secs = t.elapsed().as_secs_f64();
+    let mb = len as f64 / 1048576.0;
+    match res {
+        Ok((status, remote)) => {
+            say!("state {id}: pushed {mb:.1} MB to {to} in {secs:.1} s ({:.1} MB/s), answered {status}", mb / secs);
+            reply(w, if status == 200 { "200 OK" } else { "502 Bad Gateway" }, json!({"id": id, "tokens": tokens, "bytes": len, "to": to, "status": status, "remote": remote,
+                "timings": {"export_ms": export_ms, "transfer_ms": secs * 1e3, "mb_per_s": mb / secs}}))
+        }
+        Err(err) => reply(w, "502 Bad Gateway", json!({"error": {"message": format!("push to {to}: {err:#}"), "type": "server_error"}})),
+    }
+}
+
 /// Save, restore or erase slot `id`'s cached prompt; answers as llama-server does.
 fn slot_action(g: &mut GpuModel, id: usize, action: &str, file: Option<(String, PathBuf)>, owner: u64) -> anyhow::Result<serde_json::Value> {
     let t = Instant::now();
@@ -6177,38 +6219,18 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                 Err(err) => return send(&mut w, "404 Not Found", json!({"error": {"message": format!("{err:#}"), "type": "not_found"}})),
             };
             let export_ms = t.elapsed().as_secs_f64() * 1e3;
-            let Some((to, key)) = target else {
-                let f = std::fs::File::open(&tmp.0)?;
-                let len = f.metadata()?.len();
-                write!(w, "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {len}\r\nContent-Disposition: attachment; filename=\"{id}.strata\"\r\nX-Strata-Tokens: {}\r\nCache-Control: no-store\r\nConnection: close\r\n{cors}\r\n",
-                    v["tokens"], cors = serve::cors(&w))?;
-                let t = Instant::now();
-                std::io::copy(&mut std::io::BufReader::with_capacity(8 << 20, f), &mut w)?;
-                say!("state {id}: sent {:.1} MB in {:.1} s", len as f64 / 1048576.0, t.elapsed().as_secs_f64());
-                return Ok(());
-            };
-            // Push: the file goes to the other server's import as the body.
-            let len = std::fs::metadata(&tmp.0)?.len();
-            let t = Instant::now();
-            let agent: ureq::Agent = ureq::Agent::config_builder().timeout_connect(Some(Duration::from_secs(15))).http_status_as_error(false).build().into();
-            let res = std::fs::File::open(&tmp.0).map_err(anyhow::Error::from).and_then(|f| {
-                let mut q = agent.post(format!("{to}/v1/state/import")).header("Content-Type", "application/octet-stream");
-                if !key.is_empty() { q = q.header("Authorization", format!("Bearer {key}")); }
-                let mut resp = q.send(f)?;
-                let status = resp.status().as_u16();
-                let body = resp.body_mut().read_to_string()?;
-                Ok((status, serde_json::from_str::<serde_json::Value>(&body).unwrap_or(json!(body))))
+            // The transfer runs on its own thread, which answers the request: the model is free meanwhile (with one
+            // slot, `serve` handles one request at a time, and a GB over Wi-Fi takes minutes).
+            let (id, tokens) = (id.to_string(), v["tokens"].clone());
+            std::thread::spawn(move || {
+                let r = match target {
+                    None => send_state_file(&mut w, &tmp.0, &id, &tokens),
+                    Some((to, key)) => push_state_file(&mut w, &tmp.0, &id, &tokens, &to, &key, export_ms),
+                };
+                if let Err(err) = r { say!("state {id}: {err:#}"); }
+                drop(tmp);
             });
-            let secs = t.elapsed().as_secs_f64();
-            match res {
-                Ok((status, remote)) => {
-                    say!("state {id}: pushed {:.1} MB to {to} in {secs:.1} s ({:.1} MB/s), answered {status}", len as f64 / 1048576.0, len as f64 / 1048576.0 / secs);
-                    let ok = status == 200;
-                    send(&mut w, if ok { "200 OK" } else { "502 Bad Gateway" }, json!({"id": id, "tokens": v["tokens"], "bytes": len, "to": to, "status": status, "remote": remote,
-                        "timings": {"export_ms": export_ms, "transfer_ms": secs * 1e3, "mb_per_s": len as f64 / 1048576.0 / secs}}))
-                }
-                Err(err) => send(&mut w, "502 Bad Gateway", json!({"error": {"message": format!("push to {to}: {err:#}"), "type": "server_error"}})),
-            }
+            Ok(())
         }
         // Give expert-cache VRAM to another program, or take it back (`GpuModel::vram_reserve`).
         ("POST", "/v1/vram") => {
