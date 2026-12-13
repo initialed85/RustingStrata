@@ -60,9 +60,9 @@ void rows_q6_k(U16 w, uint wr[R], uint lane, inout float acc[R][NT]) {
             uint q1 = uint(w.v[b + ql_off / 2]) | uint(w.v[b + ql_off / 2 + 1]) << 16;        // 4 ql bytes
             uint q2 = uint(w.v[b + ql_off / 2 + 16]) | uint(w.v[b + ql_off / 2 + 17]) << 16;  // the 4 at +32
             uint qh = uint(w.v[b + 64 + qh_off / 2]) | uint(w.v[b + 64 + qh_off / 2 + 1]) << 16;
-            uint scw0 = uint(w.v[b + 96 + is / 2]), scw1 = uint(w.v[b + 96 + is / 2 + 1]), scw2 = uint(w.v[b + 96 + is / 2 + 2]), scw3 = uint(w.v[b + 96 + is / 2 + 3]);
-            // sc[0], sc[2], sc[4], sc[6] relative to is (is is even): the low bytes of four consecutive u16
-            float sc0 = float(s8(scw0, 0)), sc2 = float(s8(scw1, 0)), sc4 = float(s8(scw2, 0)), sc6 = float(s8(scw3, 0));
+            // scale bytes is, is + 2, is + 4, is + 6 (is is 0, 1, 8 or 9): byte (is & 1) of four consecutive u16
+            uint hb = is & 1u, sw = b + 96 + is / 2;
+            float sc0 = float(s8(uint(w.v[sw]), hb)), sc2 = float(s8(uint(w.v[sw + 1]), hb)), sc4 = float(s8(uint(w.v[sw + 2]), hb)), sc6 = float(s8(uint(w.v[sw + 3]), hb));
             float d = h2f(uint(w.v[b + 104]));
             [[unroll]] for (uint t = 0; t < NT; t++) {
                 vec4 sums = vec4(0.0);
