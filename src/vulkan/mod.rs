@@ -820,6 +820,12 @@ impl Inner {
             use std::sync::atomic::Ordering::Relaxed;
             let (b, d) = (VK_BARRIERS.swap(0, Relaxed), VK_DISPATCHES.swap(0, Relaxed));
             if b + d > 0 { eprintln!("vk-count: recorded {d} dispatches, {b} barriers since the last wait"); }
+            let mut k = VK_KCOUNT.lock().unwrap();
+            if d > 0 && !k.is_empty() {
+                let mut v: Vec<_> = k.drain().collect();
+                v.sort_by(|a, b| b.1.cmp(&a.1));
+                eprintln!("vk-kcount: {}", v.iter().map(|(n, c)| format!("{n}={c}")).collect::<Vec<_>>().join(" "));
+            }
         }
         self.enqueue_cb(st, graph)?;
         let cbs = std::mem::take(&mut st.queued);
@@ -1003,6 +1009,25 @@ impl Vk {
 pub(crate) static VK_BARRIERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 pub(crate) static VK_DISPATCHES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+/// Spike: dispatches recorded per kernel label since the last waited submit (printed with STRATA_VK_COUNT=1).
+pub(crate) static VK_KCOUNT: std::sync::LazyLock<Mutex<std::collections::HashMap<String, usize>>> = std::sync::LazyLock::new(|| Mutex::new(Default::default()));
+
+/// Spike (decode profile): a kernel's label, its name plus the weight type for the weight kernels ("gemv_q:Q4_K").
+fn klabel(name: &str, spec: &[u32]) -> String {
+    let weight = matches!(name, "gemv_q" | "gemv_qf" | "gemv_f" | "moe_gemv_q" | "moe_gemv_f" | "moe_down_combine" | "dequant" | "gemm_f" | "gemm_f_dp" | "gemmi_dp");
+    match spec.get(1).and_then(|&id| GgmlType::from_u32(id).ok()) {
+        Some(t) if weight => format!("{name}:{}", t.name()),
+        _ => name.to_string(),
+    }
+}
+
+/// Spike (decode profile): STRATA_VK_DUP=label,label,... records each matching dispatch twice (with a barrier between),
+/// so the tok/s lost measures what that kernel class costs a token. "all" matches every dispatch.
+fn dup_labels() -> &'static Option<Vec<String>> {
+    static D: std::sync::OnceLock<Option<Vec<String>>> = std::sync::OnceLock::new();
+    D.get_or_init(|| std::env::var("STRATA_VK_DUP").ok().filter(|v| !v.is_empty()).map(|v| v.split(',').map(String::from).collect()))
+}
+
 trait Arg { fn put(&self, v: &mut Vec<u8>); }
 impl Arg for u64 { fn put(&self, v: &mut Vec<u8>) { v.resize(v.len().next_multiple_of(8), 0); v.extend(self.to_le_bytes()) } }
 impl Arg for f64 { fn put(&self, v: &mut Vec<u8>) { v.resize(v.len().next_multiple_of(8), 0); v.extend(self.to_le_bytes()) } }
@@ -1056,6 +1081,16 @@ impl Vk {
                 d.cmd_write_timestamp(cb, vk::PipelineStageFlags::BOTTOM_OF_PIPE, *qp, 2 * names.len() as u32); } } }
             d.cmd_dispatch(cb, groups[0] as u32, groups[1] as u32, groups[2] as u32);
             VK_DISPATCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if std::env::var_os("STRATA_VK_COUNT").is_some() || dup_labels().is_some() {
+                let l = klabel(name, spec);
+                if let Some(dl) = dup_labels() {
+                    if dl.iter().any(|x| x == "all" || *x == l || (!x.contains(':') && l.split(':').next() == Some(x.as_str()))) {
+                        self.0.barrier(cb, false);
+                        d.cmd_dispatch(cb, groups[0] as u32, groups[1] as u32, groups[2] as u32);
+                    }
+                }
+                if std::env::var_os("STRATA_VK_COUNT").is_some() { *VK_KCOUNT.lock().unwrap().entry(l).or_default() += 1; }
+            }
         }
         if !st.batch || name == "quant_xq" { self.0.barrier(cb, false); }
         if st.rec.is_none() { if let Some((qp, names, _)) = &mut st.prof { if names.len() < 32767 {
