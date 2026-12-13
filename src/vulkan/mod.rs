@@ -19,6 +19,21 @@ const STAGING: usize = 64 << 20;
 const SUBMIT_BYTES: usize = 4 << 20;
 
 /// SPIR-V of every kernel, from `tools/gen_spirv.sh`.
+/// Spike (MoltenVK): the kernels that use double, rebuilt in f32 by tools/gen_spirv_nof64.sh, for devices without shaderFloat64.
+const SPV_NOF64: &[(&str, &[u8])] = &[
+    ("attn_merge", include_bytes!("spv_nof64/attn_merge.spv")),
+    ("ink_clip", include_bytes!("spv_nof64/ink_clip.spv")),
+    ("kv_store", include_bytes!("spv_nof64/kv_store.spv")),
+    ("norm_gate", include_bytes!("spv_nof64/norm_gate.spv")),
+    ("qsa_pool", include_bytes!("spv_nof64/qsa_pool.spv")),
+    ("quant_q8", include_bytes!("spv_nof64/quant_q8.spv")),
+    ("quant_xq", include_bytes!("spv_nof64/quant_xq.spv")),
+    ("rms_norm", include_bytes!("spv_nof64/rms_norm.spv")),
+    ("rope_neox", include_bytes!("spv_nof64/rope_neox.spv")),
+    ("situ_q", include_bytes!("spv_nof64/situ_q.spv")),
+    ("vit_rope", include_bytes!("spv_nof64/vit_rope.spv")),
+];
+
 const SPV: &[(&str, &[u8])] = &[
     ("add", include_bytes!("spv/add.spv")),
     ("argmax_rows", include_bytes!("spv/argmax_rows.spv")),
@@ -190,6 +205,10 @@ struct Inner {
     gfx11: bool,
     /// The device runs fixed 64-lane subgroups, split into logical 32-lane warps.
     wave64: bool,
+    /// No shaderFloat64 (Apple GPUs via MoltenVK): the SPV_NOF64 kernels run instead.
+    no_f64: bool,
+    /// The driver can require a 32-lane subgroup; MoltenVK cannot, but Apple GPUs always run 32 in compute.
+    sg_req: bool,
     /// Use double-precision quantizer reciprocals (`RCP_D`, spec constant 13) on AMD devices even in wave32.
     rcp_d: bool,
     /// Decode attention never switches to its long-context kernel (attn_decode_gqa): the AMD proprietary driver gives
@@ -366,7 +385,8 @@ fn unusable(instance: &ash::Instance, pd: vk::PhysicalDevice) -> Option<String> 
     if p.device_type == vk::PhysicalDeviceType::CPU { return Some("a CPU device".into()); }
     if p.api_version < vk::API_VERSION_1_3 { return Some("Vulkan 1.3 is needed".into()); }
     if !((sg.min_subgroup_size..=sg.max_subgroup_size).contains(&32) && sg.required_subgroup_size_stages.contains(vk::ShaderStageFlags::COMPUTE))
-        && !(sg.min_subgroup_size == 64 && sg.max_subgroup_size == 64 && p11.subgroup_size == 64) {
+        && !(sg.min_subgroup_size == 64 && sg.max_subgroup_size == 64 && p11.subgroup_size == 64)
+        && !(sg.max_subgroup_size == 32 && p11.subgroup_size == 32) {
         return Some(format!("subgroup size 32 or fixed size 64 is needed (it has {}-{})", sg.min_subgroup_size, sg.max_subgroup_size));
     }
     let ops = vk::SubgroupFeatureFlags::ARITHMETIC | vk::SubgroupFeatureFlags::SHUFFLE;
@@ -376,9 +396,9 @@ fn unusable(instance: &ash::Instance, pd: vk::PhysicalDevice) -> Option<String> 
     let (mut f11, mut f12, mut f13) = Default::default();
     let mut f = features(&mut f11, &mut f12, &mut f13);
     unsafe { instance.get_physical_device_features2(pd, &mut f) };
-    let (int16, int64, f64) = (f.features.shader_int16, f.features.shader_int64, f.features.shader_float64);
+    let (int16, int64) = (f.features.shader_int16, f.features.shader_int64);
     let missing: Vec<_> = [
-        ("shaderInt16", int16), ("shaderInt64", int64), ("shaderFloat64", f64), ("storageBuffer16BitAccess", f11.storage_buffer16_bit_access),
+        ("shaderInt16", int16), ("shaderInt64", int64), ("storageBuffer16BitAccess", f11.storage_buffer16_bit_access),
         ("bufferDeviceAddress", f12.buffer_device_address), ("storageBuffer8BitAccess", f12.storage_buffer8_bit_access),
         ("shaderInt8", f12.shader_int8), ("shaderFloat16", f12.shader_float16), ("vulkanMemoryModel", f12.vulkan_memory_model),
         ("vulkanMemoryModelDeviceScope", f12.vulkan_memory_model_device_scope),
@@ -409,7 +429,13 @@ impl Vk {
         if std::env::var_os("radv_device_coherent_memory").is_none() { unsafe { std::env::set_var("radv_device_coherent_memory", "true") } }
         let entry = unsafe { ash::Entry::load() }.context("Vulkan init")?;
         let app = vk::ApplicationInfo::default().api_version(vk::API_VERSION_1_3);
-        let instance = unsafe { entry.create_instance(&vk::InstanceCreateInfo::default().application_info(&app), None) }
+        // macOS (MoltenVK) is a portability driver: the loader lists it only with VK_KHR_portability_enumeration.
+        let portability = unsafe { entry.enumerate_instance_extension_properties(None) }.unwrap_or_default().iter()
+            .any(|e| e.extension_name_as_c_str() == Ok(ash::khr::portability_enumeration::NAME));
+        let iexts = if portability { vec![ash::khr::portability_enumeration::NAME.as_ptr()] } else { vec![] };
+        let iflags = if portability { vk::InstanceCreateFlags::ENUMERATE_PORTABILITY_KHR } else { vk::InstanceCreateFlags::empty() };
+        let instance = unsafe { entry.create_instance(&vk::InstanceCreateInfo::default().application_info(&app)
+            .enabled_extension_names(&iexts).flags(iflags), None) }
             .context("Vulkan init")?;
         let mut usable = vec![];
         let mut why = vec![];
@@ -484,6 +510,8 @@ impl Vk {
         let dp_tile = !coop && limits.max_compute_work_group_invocations >= 1024 && limits.max_compute_shared_memory_size >= 32 << 10
             && std::env::var_os("STRATA_VK_DP_OLD").is_none();
         if coop { exts.push(ash::khr::cooperative_matrix::NAME.as_ptr()) }
+        // A portability (MoltenVK) device must have VK_KHR_portability_subset enabled when it lists it.
+        if has(ash::khr::portability_subset::NAME) { exts.push(ash::khr::portability_subset::NAME.as_ptr()) }
         let mut fdc = vk::PhysicalDeviceCoherentMemoryFeaturesAMD::default();
         let amd_coherent = has(ash::amd::device_coherent_memory::NAME) && {
             unsafe { instance.get_physical_device_features2(pd, &mut vk::PhysicalDeviceFeatures2::default().push_next(&mut fdc)) };
@@ -512,7 +540,12 @@ impl Vk {
         let mut f = features(&mut f11, &mut f12, &mut f13);
         f.features.shader_int16 = vk::TRUE;
         f.features.shader_int64 = vk::TRUE;
-        f.features.shader_float64 = vk::TRUE;
+        let mut fq = vk::PhysicalDeviceFeatures2::default();
+        unsafe { instance.get_physical_device_features2(pd, &mut fq) };
+        let no_f64 = fq.features.shader_float64 == vk::FALSE;
+        if no_f64 { crate::say!("vulkan: no shaderFloat64; f32 RoPE / reciprocal kernels (spike)"); }
+        let sg_req = sg.required_subgroup_size_stages.contains(vk::ShaderStageFlags::COMPUTE);
+        f.features.shader_float64 = if no_f64 { vk::FALSE } else { vk::TRUE };
         if coop { f = f.push_next(&mut fcoop) }
         if stats { f = f.push_next(&mut fstats) }
         if amd_coherent { f = f.push_next(&mut fdc) }
@@ -580,7 +613,7 @@ impl Vk {
         let ts_period = limits.timestamp_period;
         let rcp_d = dev_props.vendor_id == 0x1002;
         let gqa1 = rcp_d && drv.driver_id != vk::DriverId::MESA_RADV && std::env::var_os("STRATA_ATT_GQA_MIN").is_none();
-        let inner = Inner { _entry: entry, instance, pd, dev, queue, tq, qfs: [qf, tf.unwrap_or(qf)], csem, tsem, mem, budget, freed: Default::default(), margin: Default::default(), igpu, gfx11, wave64, rcp_d, gqa1, coop, dp_tile, coop_i8, dp4, amd_coherent, amd_plain, cr, llama: crate::cuda::llama_numerics() as u32, kv_k_mode, kv_v_mode, smem_limit, ts_period, stats, layout, st: Mutex::new(st) };
+        let inner = Inner { _entry: entry, instance, pd, dev, queue, tq, qfs: [qf, tf.unwrap_or(qf)], csem, tsem, mem, budget, freed: Default::default(), margin: Default::default(), igpu, gfx11, wave64, no_f64, sg_req, rcp_d, gqa1, coop, dp_tile, coop_i8, dp4, amd_coherent, amd_plain, cr, llama: crate::cuda::llama_numerics() as u32, kv_k_mode, kv_v_mode, smem_limit, ts_period, stats, layout, st: Mutex::new(st) };
         let staging = inner.buffer(STAGING, HOST)?;
         let map = unsafe { inner.dev.map_memory(staging.1, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) };
         let mut st = inner.st();
@@ -891,7 +924,7 @@ impl Inner {
     /// The pipeline of kernel `name` with specialization constants `spec` (ids 0, 1, ...), created on first use.
     fn pipeline(&self, st: &mut State, name: &'static str, spec: &[u32]) -> anyhow::Result<vk::Pipeline> {
         if let Some(&p) = st.pipes.get(&(name, spec.to_vec())) { return Ok(p); }
-        let code = SPV.iter().find(|s| s.0 == name).with_context(|| format!("no Vulkan kernel {name}"))?.1;
+        let code = (if self.no_f64 { SPV_NOF64.iter().find(|s| s.0 == name) } else { None }).or_else(|| SPV.iter().find(|s| s.0 == name)).with_context(|| format!("no Vulkan kernel {name}"))?.1;
         // One choke point for Workgroup shared memory: the driver creates such a pipeline and faults at dispatch.
         spv_smem::check_shared_memory(name, spec, self.kv_k_mode, self.kv_v_mode, self.smem_limit)?;
         let words = ash::util::read_spv(&mut std::io::Cursor::new(code))?;
@@ -906,7 +939,8 @@ impl Inner {
         let si = vk::SpecializationInfo::default().map_entries(&entries).data(&data);
         let mut sub = vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default().required_subgroup_size(32);
         let stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(m).name(c"main").specialization_info(&si);
-        let stage = if self.wave64 { stage } else { stage.flags(vk::PipelineShaderStageCreateFlags::REQUIRE_FULL_SUBGROUPS).push_next(&mut sub) };
+        let stage = if self.wave64 { stage } else if !self.sg_req { stage.flags(vk::PipelineShaderStageCreateFlags::REQUIRE_FULL_SUBGROUPS) }
+            else { stage.flags(vk::PipelineShaderStageCreateFlags::REQUIRE_FULL_SUBGROUPS).push_next(&mut sub) };
         let r = unsafe { self.dev.create_compute_pipelines(vk::PipelineCache::null(),
             &[vk::ComputePipelineCreateInfo::default().stage(stage).layout(self.layout)
                 .flags(if self.stats { vk::PipelineCreateFlags::CAPTURE_STATISTICS_KHR } else { vk::PipelineCreateFlags::empty() })], None) };
