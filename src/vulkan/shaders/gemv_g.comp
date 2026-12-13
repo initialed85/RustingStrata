@@ -1,0 +1,171 @@
+#version 460
+// Apple GPU decode GEMV (Vk::apple_kernels): y[t * ys + row] = W[row] . x[t] for t < NT, x in f32, with
+// llama.cpp ggml-metal's work mapping (mul_mv.metal kernel_mul_mv_{q8_0,q6_K,q4_K}_f32_impl, MIT, ggml authors):
+// R rows a subgroup, each lane covering a wide run of a block, several blocks in flight. Through MoltenVK this
+// reaches native Metal speed where gemv_q's one row a subgroup, 8 values a lane, stays near a third of it.
+// Not bit-identical to gemv_q: x is not rounded to int8 and the sums run in another order.
+// Same push constants as gemv_q, with x (f32) in place of xq, plus x's row stride. Supports the dual matrix of gemvq2
+// (rows .. rows + rows2 from w2 into y2) and the row ids of gemv_rows. 2 subgroups of 32 a workgroup.
+layout(local_size_x = 64) in;
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_control_flow_attributes : require
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer I32 { int v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer U32 { uint v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) buffer U16 { uint16_t v[]; };
+layout(push_constant) uniform P { U16 w; F32 x; F32 y; uint64_t w2; uint64_t y2; I32 ids; uint ys; uint rows; uint rows2; uint cols; float sc1; float sc2; uint xs; } p;
+layout(constant_id = 1) const uint T = 8;     // ggml type: 8 Q8_0, 12 Q4_K, 14 Q6_K
+layout(constant_id = 5) const uint NT = 1;    // inputs (1 to 4)
+const uint R = T == 8 ? 4 : 2;                // rows a subgroup
+
+float h2f(uint h) { return unpackHalf2x16(h).x; }
+int s8(uint v, uint b) { return int(v << (24 - 8 * b)) >> 24; }  // signed byte b of v
+
+// Row sums of one subgroup: rows w_r (u16 index of the row's first block) of type T against x.
+void rows_q8_0(U16 w, uint wr[R], uint lane, inout float acc[R][NT]) {
+    // 4 lanes a 34-byte block (8 values each), 8 blocks a step.
+    uint nb = p.cols / 32, ix = lane / 4, il = lane % 4;
+    for (uint ib = ix; ib < nb; ib += 8) {
+        float yl[NT][8];
+        [[unroll]] for (uint t = 0; t < NT; t++) [[unroll]] for (uint i = 0; i < 8; i++) yl[t][i] = p.x.v[t * p.xs + ib * 32 + il * 8 + i];
+        [[unroll]] for (uint r = 0; r < R; r++) {
+            uint b = wr[r] + ib * 17;  // 17 u16 a block
+            float d = h2f(uint(w.v[b]));
+            uint q0 = uint(w.v[b + 1 + il * 4]), q1 = uint(w.v[b + 2 + il * 4]), q2 = uint(w.v[b + 3 + il * 4]), q3 = uint(w.v[b + 4 + il * 4]);
+            uint qq[4] = {q0, q1, q2, q3};
+            [[unroll]] for (uint t = 0; t < NT; t++) {
+                float s = 0.0;
+                [[unroll]] for (uint i = 0; i < 4; i++) { s += float(s8(qq[i], 0)) * yl[t][2 * i]; s += float(s8(qq[i], 1)) * yl[t][2 * i + 1]; }
+                acc[r][t] += s * d;
+            }
+        }
+    }
+}
+
+void rows_q6_k(U16 w, uint wr[R], uint lane, inout float acc[R][NT]) {
+    // 105 u16 a 210-byte block: ql @0 (64 u16), qh @64 (32), scales @96 (8), d @104. 2 lanes a block pair step.
+    uint nb = p.cols / 256, tid = lane / 2, ix = lane % 2, ip = tid / 8, il = tid % 8, l0 = 4 * il, is = 8 * ip + l0 / 16;
+    uint y_off = 128 * ip + l0, ql_off = 64 * ip + l0, qh_off = 32 * ip + l0;
+    for (uint i = ix; i < nb; i += 2) {
+        float yl[NT][16];
+        [[unroll]] for (uint t = 0; t < NT; t++) [[unroll]] for (uint l = 0; l < 4; l++) {
+            uint o = t * p.xs + i * 256 + y_off + l;
+            yl[t][4 * l + 0] = p.x.v[o]; yl[t][4 * l + 1] = p.x.v[o + 32]; yl[t][4 * l + 2] = p.x.v[o + 64]; yl[t][4 * l + 3] = p.x.v[o + 96];
+        }
+        [[unroll]] for (uint r = 0; r < R; r++) {
+            uint b = wr[r] + i * 105;
+            uint q1 = uint(w.v[b + ql_off / 2]) | uint(w.v[b + ql_off / 2 + 1]) << 16;        // 4 ql bytes
+            uint q2 = uint(w.v[b + ql_off / 2 + 16]) | uint(w.v[b + ql_off / 2 + 17]) << 16;  // the 4 at +32
+            uint qh = uint(w.v[b + 64 + qh_off / 2]) | uint(w.v[b + 64 + qh_off / 2 + 1]) << 16;
+            uint scw0 = uint(w.v[b + 96 + is / 2]), scw1 = uint(w.v[b + 96 + is / 2 + 1]), scw2 = uint(w.v[b + 96 + is / 2 + 2]), scw3 = uint(w.v[b + 96 + is / 2 + 3]);
+            // sc[0], sc[2], sc[4], sc[6] relative to is (is is even): the low bytes of four consecutive u16
+            float sc0 = float(s8(scw0, 0)), sc2 = float(s8(scw1, 0)), sc4 = float(s8(scw2, 0)), sc6 = float(s8(scw3, 0));
+            float d = h2f(uint(w.v[b + 104]));
+            [[unroll]] for (uint t = 0; t < NT; t++) {
+                vec4 sums = vec4(0.0);
+                [[unroll]] for (uint l = 0; l < 4; l++) {
+                    uint a = (q1 >> (8 * l)) & 255u, c = (q2 >> (8 * l)) & 255u, h = (qh >> (8 * l)) & 255u;
+                    sums[0] += yl[t][4 * l + 0] * float(int((a & 0xFu) | ((h & 0x03u) << 4)) - 32);
+                    sums[1] += yl[t][4 * l + 1] * float(int((c & 0xFu) | ((h & 0x0Cu) << 2)) - 32);
+                    sums[2] += yl[t][4 * l + 2] * float(int((a >> 4) | (h & 0x30u)) - 32);
+                    sums[3] += yl[t][4 * l + 3] * float(int((c >> 4) | ((h & 0xC0u) >> 2)) - 32);
+                }
+                acc[r][t] += d * (sums[0] * sc0 + sums[1] * sc2 + sums[2] * sc4 + sums[3] * sc6);
+            }
+        }
+    }
+}
+
+void rows_q4_k(U16 w, uint wr[R], uint lane, inout float acc[R][NT]) {
+    // 72 u16 a 144-byte block: d, dmin @0, 12 scale bytes @2, qs @8.
+    uint nb = p.cols / 256, ix = lane / 8, it = lane % 8, iq = it / 4, ir = it % 4;
+    for (uint ib = ix; ib < nb; ib += 4) {
+        float yl[NT][16], yh[NT][16]; vec4 sumy[NT];
+        [[unroll]] for (uint t = 0; t < NT; t++) {
+            sumy[t] = vec4(0.0);
+            uint yo = t * p.xs + ib * 256 + 64 * iq + 8 * ir;
+            [[unroll]] for (uint i = 0; i < 8; i++) {
+                yl[t][i] = p.x.v[yo + i];        sumy[t][0] += yl[t][i];
+                yl[t][i + 8] = p.x.v[yo + i + 32];   sumy[t][1] += yl[t][i + 8];
+                yh[t][i] = p.x.v[yo + i + 128];  sumy[t][2] += yh[t][i];
+                yh[t][i + 8] = p.x.v[yo + i + 160];  sumy[t][3] += yh[t][i + 8];
+            }
+        }
+        [[unroll]] for (uint r = 0; r < R; r++) {
+            uint b = wr[r] + ib * 72, sc = b + 2 + iq, q1 = b + 8 + 16 * iq + 4 * ir, q2 = q1 + 32;
+            uint s0 = uint(w.v[sc]), s2 = uint(w.v[sc + 2]), s4 = uint(w.v[sc + 4]);
+            uint c0 = s0 & 0x3f3fu, c1 = s2 & 0x3f3fu, c2 = (s4 & 0x0f0fu) | ((s0 & 0xc0c0u) >> 2), c3 = ((s4 >> 4) & 0x0f0fu) | ((s2 & 0xc0c0u) >> 2);
+            vec2 dm = unpackHalf2x16(uint(w.v[b]) | (uint(w.v[b + 1]) << 16));
+            uint qa[4], qc[4];
+            [[unroll]] for (uint i = 0; i < 4; i++) { qa[i] = uint(w.v[q1 + i]); qc[i] = uint(w.v[q2 + i]); }
+            [[unroll]] for (uint t = 0; t < NT; t++) {
+                vec4 acc1 = vec4(0.0), acc2 = vec4(0.0);
+                [[unroll]] for (uint i = 0; i < 4; i++) {
+                    acc1[0] += yl[t][2 * i + 0] * float(qa[i] & 0x000Fu);
+                    acc1[1] += yl[t][2 * i + 1] * float(qa[i] & 0x0F00u);
+                    acc1[2] += yl[t][2 * i + 8] * float(qa[i] & 0x00F0u);
+                    acc1[3] += yl[t][2 * i + 9] * float(qa[i] & 0xF000u);
+                    acc2[0] += yh[t][2 * i + 0] * float(qc[i] & 0x000Fu);
+                    acc2[1] += yh[t][2 * i + 1] * float(qc[i] & 0x0F00u);
+                    acc2[2] += yh[t][2 * i + 8] * float(qc[i] & 0x00F0u);
+                    acc2[3] += yh[t][2 * i + 9] * float(qc[i] & 0xF000u);
+                }
+                acc[r][t] += dm.x * ((acc1[0] + acc1[1] / 256.0) * float(c0 & 255u) + (acc1[2] + acc1[3] / 256.0) * float(c0 >> 8) / 16.0 +
+                                     (acc2[0] + acc2[1] / 256.0) * float(c2 & 255u) + (acc2[2] + acc2[3] / 256.0) * float(c2 >> 8) / 16.0) -
+                             dm.y * (sumy[t][0] * float(c1 & 255u) + sumy[t][1] * float(c1 >> 8) + sumy[t][2] * float(c3 & 255u) + sumy[t][3] * float(c3 >> 8));
+            }
+        }
+    }
+}
+
+void main() {
+    uint lane = gl_SubgroupInvocationID, tot = p.rows + p.rows2;
+    uint row0 = (gl_WorkGroupID.x * 2 + gl_SubgroupID) * R;
+    if (row0 >= tot) return;
+    // Rows of this subgroup; all in the first or all in the second matrix only when rows % R == 0, so each row carries
+    // its own base. Past the end: the last row again, not written.
+    uint rowb16 = (T == 8 ? p.cols / 32 * 17 : T == 14 ? p.cols / 256 * 105 : p.cols / 256 * 72);
+    U16 w = p.w;
+    uint wr[R]; bool sec[R]; uint lr[R];
+    bool split = false;
+    [[unroll]] for (uint r = 0; r < R; r++) {
+        uint row = min(row0 + r, tot - 1);
+        sec[r] = row >= p.rows;
+        lr[r] = sec[r] ? row - p.rows : row;
+        uint wrow = (!sec[r] && uint64_t(p.ids) != 0) ? uint(p.ids.v[lr[r]]) : lr[r];
+        wr[r] = wrow * rowb16;
+        split = split || (sec[r] != sec[0]);
+    }
+    float acc[R][NT];
+    [[unroll]] for (uint r = 0; r < R; r++) [[unroll]] for (uint t = 0; t < NT; t++) acc[r][t] = 0.0;
+    if (!split) {
+        U16 wb = sec[0] ? U16(p.w2) : p.w;
+        if (T == 8) rows_q8_0(wb, wr, lane, acc);
+        else if (T == 14) rows_q6_k(wb, wr, lane, acc);
+        else rows_q4_k(wb, wr, lane, acc);
+    } else {
+        // A subgroup straddling the two matrices (rows % R != 0): one row at a time against its own base.
+        [[unroll]] for (uint r = 0; r < R; r++) {
+            uint w1[R]; float a1[R][NT];
+            [[unroll]] for (uint q = 0; q < R; q++) { w1[q] = wr[r]; [[unroll]] for (uint t = 0; t < NT; t++) a1[q][t] = 0.0; }
+            U16 wb = sec[r] ? U16(p.w2) : p.w;
+            if (T == 8) rows_q8_0(wb, w1, lane, a1);
+            else if (T == 14) rows_q6_k(wb, w1, lane, a1);
+            else rows_q4_k(wb, w1, lane, a1);
+            [[unroll]] for (uint t = 0; t < NT; t++) acc[r][t] = a1[0][t];
+        }
+    }
+    [[unroll]] for (uint r = 0; r < R; r++) {
+        if (row0 + r >= tot) break;
+        F32 y = sec[r] ? F32(p.y2) : p.y;
+        uint ys = sec[r] ? p.rows2 : p.ys;
+        float sc = sec[r] ? p.sc2 : p.sc1;
+        [[unroll]] for (uint t = 0; t < NT; t++) {
+            float v = subgroupAdd(acc[r][t]);
+            if (lane == 0) y.v[t * ys + lr[r]] = v * sc;
+        }
+    }
+}

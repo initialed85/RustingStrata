@@ -66,6 +66,7 @@ const SPV: &[(&str, &[u8])] = &[
     ("gemmi_s2_16", include_bytes!("spv/gemmi_s2_16.spv")),
     ("gemv_f", include_bytes!("spv/gemv_f.spv")),
     ("gemv_q", include_bytes!("spv/gemv_q.spv")),
+    ("gemv_g", include_bytes!("spv/gemv_g.spv")),
     ("hadamard", include_bytes!("spv/hadamard.spv")),
     ("hc_mix", include_bytes!("spv/hc_mix.spv")),
     ("hc_silu", include_bytes!("spv/hc_silu.spv")),
@@ -1286,6 +1287,14 @@ impl Vk {
 }
 
 impl Vk {
+    /// Apple GPUs: `gemv_g` (ggml-metal's mapping, f32 x) for the types it has, when the caller passed x. Rows a
+    /// workgroup. STRATA_VK_GEMV_G=0 keeps gemv_q.
+    fn gemv_g_rows(&self, ty: GgmlType, cols: usize, nt: usize, x: u64) -> Option<usize> {
+        static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !self.0.apple || x == 0 || nt > 4 || cols % 256 != 0 || *OFF.get_or_init(|| std::env::var("STRATA_VK_GEMV_G").is_ok_and(|v| v == "0")) { return None }
+        match ty { GgmlType::Q8_0 => Some(8), GgmlType::Q6K | GgmlType::Q4K => Some(4), _ => None }
+    }
+
     /// Rows a subgroup in gemv_q (its specialization constant 6). Apple GPUs gain from several rows sharing the x
     /// loads; the result is bit-identical for any value. STRATA_VK_GEMV_ROWS overrides (1 = the original kernel).
     fn gemv_rows_sg(&self, rows: usize) -> u32 {
@@ -1625,6 +1634,9 @@ impl Backend for Vk {
             let spec = [&spec[..], &[32 * wpb as u32]].concat();
             return self.run("gemv_f", &spec, [w.rows.div_ceil(wpb), 1, 1], &[&w.ptr, &x, &y, &(x_stride as u32), &(y_stride as u32), &nc, &(w.rows as u32), &w.scale]);
         }
+        if let Some(rpw) = self.gemv_g_rows(w.ty, w.cols, nt, x) {
+            return self.run("gemv_g", &spec, [w.rows.div_ceil(rpw), 1, 1], &[&w.ptr, &x, &y, &0u64, &0u64, &0u64, &(y_stride as u32), &(w.rows as u32), &0u32, &nc, &w.scale, &1.0f32, &(x_stride as u32)]);
+        }
         let xq = if xq != 0 { xq } else {
             ensure!(nt * w.cols * 9 / 8 <= XQ, "gemv: {nt} x {} inputs do not fit the quantized-x buffer", w.cols);
             self.quant_xq(x, x_stride, w.cols, nt, self.1.addr())?;
@@ -1641,6 +1653,10 @@ impl Backend for Vk {
         }
         ensure!((1..=crate::cpu_worker::TMAX).contains(&nt), "gemvq2: {nt} inputs (1 to {})", crate::cpu_worker::TMAX);
         let (nc, spec) = (gemv_cols(self.0.llama, a.ty, a.cols)?, [&self.wspec(a.ty)[..], &[nt as u32]].concat());
+        if let Some(rpw) = self.gemv_g_rows(a.ty, a.cols, nt, x) {
+            return self.run("gemv_g", &spec, [(a.rows + b.rows).div_ceil(rpw), 1, 1],
+                &[&a.ptr, &x, &ya, &b.ptr, &yb, &0u64, &(a.rows as u32), &(a.rows as u32), &(b.rows as u32), &nc, &a.scale, &b.scale, &(x_stride as u32)]);
+        }
         let xq = if xq != 0 { xq } else {
             ensure!(nt * a.cols * 9 / 8 <= XQ, "gemvq2: {nt} x {} inputs do not fit the quantized-x buffer", a.cols);
             self.quant_xq(x, x_stride, a.cols, nt, self.1.addr())?;
@@ -1659,6 +1675,9 @@ impl Backend for Vk {
         ensure!(!w.ty.float_x(), "gemv_rows: float weights unsupported");
         ensure!((1..=crate::cpu_worker::TMAX).contains(&nt), "gemv_rows_n: {nt} inputs (1 to {})", crate::cpu_worker::TMAX);
         let (nc, spec) = (gemv_cols(self.0.llama, w.ty, w.cols)?, [&self.wspec(w.ty)[..], &[nt as u32]].concat());
+        if let Some(rpw) = self.gemv_g_rows(w.ty, w.cols, nt, x) {
+            return self.run("gemv_g", &spec, [n_rows.div_ceil(rpw), 1, 1], &[&w.ptr, &x, &y, &0u64, &0u64, &ids, &(n_rows as u32), &(n_rows as u32), &0u32, &nc, &w.scale, &1.0f32, &(x_stride as u32)]);
+        }
         let xq = if xq != 0 { xq } else {
             ensure!(nt * w.cols * 9 / 8 <= XQ, "gemv_rows: {nt} x {} do not fit quantized-x buffer", w.cols);
             self.quant_xq(x, x_stride, w.cols, nt, self.1.addr())?;
