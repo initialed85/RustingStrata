@@ -5146,8 +5146,9 @@ enum Job {
     /// `POST /slots/{id}` (`slot_action`), refused while a request holds the slot.
     Slot { slot: usize, action: String, file: Option<(String, PathBuf)>, owner: u64, back: std::sync::mpsc::Sender<anyhow::Result<serde_json::Value>> },
     /// `/v1/state/*` (`state_action`), run before the next prefill; a prefill runs in a free slot, with the decoding
-    /// slots' steps between its forwards. `admin`: the key may reach every key's states.
-    State { op: StateOp, owner: u64, admin: bool, back: std::sync::mpsc::Sender<anyhow::Result<serde_json::Value>> },
+    /// slots' steps between its forwards, and waits in the queue while every slot is held (`Sched::prefills`).
+    /// `admin`: the key may reach every key's states. `gone`: as `Chat`'s, a waiting prefill is dropped.
+    State { op: StateOp, owner: u64, admin: bool, gone: std::sync::Arc<std::sync::atomic::AtomicBool>, back: std::sync::mpsc::Sender<anyhow::Result<serde_json::Value>> },
     /// `POST /v1/vram` (`GpuModel::vram_reserve`), between two decode steps.
     Vram { reserve: Option<usize>, back: std::sync::mpsc::Sender<anyhow::Result<serde_json::Value>> },
 }
@@ -5201,8 +5202,19 @@ fn run_state(l: &mut Loaded, op: StateOp, who: &serve::Who) -> anyhow::Result<se
         Runner::Gpu(g) => state_action(g, op, who.id, who.admin, &mut |_| Ok(())),
         Runner::Slot(c) => {
             let (back, rx) = std::sync::mpsc::channel();
-            c.tx.send(Job::State { op, owner: who.id, admin: who.admin, back }).map_err(|_| anyhow::anyhow!("model gone"))?;
-            rx.recv().map_err(|_| anyhow::anyhow!("model gone"))?
+            let gone = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            c.tx.send(Job::State { op, owner: who.id, admin: who.admin, gone: gone.clone(), back }).map_err(|_| anyhow::anyhow!("model gone"))?;
+            // A prefill may wait for a slot: a client that leaves meanwhile is flagged, and the model drops it (as `submit`).
+            loop {
+                match rx.recv_timeout(Duration::from_millis(250)) {
+                    Ok(x) => break x,
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => if !gone.load(Relaxed) && c.conn.as_ref().is_some_and(serve::gone) {
+                        gone.store(true, Relaxed);
+                    },
+                    Err(_) if gone.load(Relaxed) => anyhow::bail!("client closed the connection"),
+                    Err(_) => anyhow::bail!("model gone"),
+                }
+            }
         }
         _ => anyhow::bail!("prompt states are not available for this model"),
     }
@@ -5375,6 +5387,9 @@ struct Sched {
     since: Option<Instant>,
     /// `Job::Slot`s, run before the next prefill.
     slot_jobs: Vec<Job>,
+    /// State prefills (`Job::State` with `StateOp::Prefill`) waiting for a free slot, oldest first, each with the
+    /// number of chats queued before it that start first.
+    prefills: std::collections::VecDeque<(usize, Job)>,
 }
 
 impl Sched {
@@ -5407,11 +5422,25 @@ impl Sched {
             match j {
                 Job::Done(s) => { self.held[s] = false; self.tick += 1; self.freed[s] = self.tick; }
                 Job::Step { slot, token, logits, back } => { self.since.get_or_insert_with(Instant::now); self.steps.push((slot, token, logits, back)); }
+                j @ Job::State { op: StateOp::Prefill { .. }, .. } => self.prefills.push_back((self.chats.len(), j)),
                 j @ (Job::Slot { .. } | Job::Vram { .. } | Job::State { .. }) => self.slot_jobs.push(j),
                 c => self.chats.push_back(c),
             }
         }
     }
+
+    /// The waiting prefill to run now: the oldest, once a slot is free and the chats queued before it have started.
+    /// Prefills whose client left are dropped (their reply channel closes).
+    fn next_prefill(&mut self) -> Option<Job> {
+        self.prefills.retain(|(_, j)| !matches!(j, Job::State { gone, .. } if gone.load(Relaxed)));
+        let ahead = self.chats.len();
+        for p in &mut self.prefills { p.0 = p.0.min(ahead); }
+        let free = self.held.iter().any(|&h| !h);
+        if free && self.prefills.front().is_some_and(|p| p.0 == 0) { self.prefills.pop_front().map(|p| p.1) } else { None }
+    }
+
+    /// `started` queued chats took a slot: the prefills that waited behind them move up.
+    fn chats_started(&mut self, started: usize) { for p in &mut self.prefills { p.0 = p.0.saturating_sub(started); } }
 
     fn ready(&self) -> bool { self.since.is_some_and(|t| self.steps.len() >= self.decoding() || t.elapsed() >= Self::GATHER) }
 
@@ -5451,6 +5480,64 @@ impl Sched {
             Ok(rows) => for (b, l) in batch.into_iter().zip(rows) { let _ = b.3.send(Ok(l)); },
             Err(err) => for b in batch { let _ = b.3.send(Err(serve::copy_err(&err))); },
         }
+    }
+}
+
+#[cfg(test)]
+mod sched_prefill_tests {
+    use super::{Job, Sched, StateOp};
+    use std::sync::{Arc, atomic::AtomicBool, mpsc::channel};
+
+    fn prefill(gone: &Arc<AtomicBool>) -> (Job, std::sync::mpsc::Receiver<anyhow::Result<serde_json::Value>>) {
+        let (back, rx) = channel();
+        (Job::State { op: StateOp::Prefill { ids: vec![1, 2, 3], next: 4 }, owner: 0, admin: false, gone: gone.clone(), back }, rx)
+    }
+
+    fn chat() -> Job {
+        Job::Chat { ids: vec![1], sys: 0, keep: 0, owner: 0, gone: Arc::new(AtomicBool::new(false)), back: channel().0 }
+    }
+
+    #[test]
+    fn a_prefill_waits_for_the_slot_and_behind_the_chat_queued_before_it() {
+        let mut s = Sched { held: vec![true], freed: vec![0], who: vec![0], ..Default::default() };
+        let (tx, jobs) = channel();
+        let gone = Arc::new(AtomicBool::new(false));
+        let (p, _rx) = prefill(&gone);
+        tx.send(chat()).unwrap();
+        tx.send(p).unwrap();
+        s.take(&jobs, std::time::Duration::ZERO);
+        assert_eq!((s.chats.len(), s.prefills.len()), (1, 1));
+        assert!(s.next_prefill().is_none(), "the slot is held");
+        tx.send(Job::Done(0)).unwrap();
+        s.take(&jobs, std::time::Duration::ZERO);
+        assert!(s.next_prefill().is_none(), "the chat queued first starts first");
+        s.chats.pop_front();
+        s.held[0] = true;
+        s.chats_started(1);
+        assert!(s.next_prefill().is_none(), "the chat holds the slot");
+        // A chat that comes after the prefill does not go before it.
+        tx.send(chat()).unwrap();
+        tx.send(Job::Done(0)).unwrap();
+        s.take(&jobs, std::time::Duration::ZERO);
+        assert!(matches!(s.next_prefill(), Some(Job::State { op: StateOp::Prefill { .. }, .. })));
+        assert!(s.prefills.is_empty());
+    }
+
+    #[test]
+    fn prefills_run_oldest_first_and_one_whose_client_left_is_dropped() {
+        let mut s = Sched { held: vec![true], freed: vec![0], who: vec![0], ..Default::default() };
+        let (tx, jobs) = channel();
+        let (left, kept) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+        let ((a, a_rx), (b, _b_rx)) = (prefill(&left), prefill(&kept));
+        tx.send(a).unwrap();
+        tx.send(b).unwrap();
+        s.take(&jobs, std::time::Duration::ZERO);
+        left.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(s.next_prefill().is_none());
+        assert_eq!(s.prefills.len(), 1);
+        assert!(a_rx.recv().is_err(), "the dropped prefill's reply channel is closed");
+        s.held[0] = false;
+        assert!(matches!(s.next_prefill(), Some(Job::State { gone, .. }) if Arc::ptr_eq(&gone, &kept)));
     }
 }
 
@@ -5515,39 +5602,35 @@ impl Serving {
                             let _ = back.send(if busy { Err(anyhow::anyhow!("slot {slot} is busy with a request")) } else { slot_action(g, slot, &action, file, owner) });
                         }
                         Job::Vram { reserve, back } => { let _ = back.send(g.vram_reserve(reserve)); }
-                        // A prefill takes the free slot whose saved state the prefix extends the furthest, else the least
-                        // recently used one, as a chat does; the decoding slots step between its forwards.
-                        Job::State { op: op @ StateOp::Prefill { .. }, owner, admin, back } => {
-                            let StateOp::Prefill { ids, .. } = &op else { unreachable!() };
-                            let pick = (0..n).filter(|&i| !s.held[i]).max_by_key(|&i| {
-                                let (sv, o) = g.slot_saved(i);
-                                (if o == owner && ids.starts_with(sv) { sv.len() } else { 0 }, std::cmp::Reverse(s.freed[i]))
-                            });
-                            let r = match pick {
-                                None => Err(anyhow::anyhow!("every slot is busy with a request; try again")),
-                                Some(sl) => {
-                                    g.use_slot(sl);
-                                    let mut t0 = Instant::now();
-                                    let mut between = |g: &mut GpuModel| {
-                                        let end = Instant::now() + t0.elapsed();
-                                        while s.decoding() > 0 && Instant::now() < end {
-                                            s.take(&jobs, s.wait().min(end.saturating_duration_since(Instant::now())));
-                                            if s.ready() { s.run(g); }
-                                        }
-                                        t0 = Instant::now();
-                                        Ok(())
-                                    };
-                                    let r = state_action(g, op, owner, admin, &mut between);
-                                    s.tick += 1;
-                                    s.freed[sl] = s.tick;
-                                    r
-                                }
-                            };
-                            let _ = back.send(r);
-                        }
-                        Job::State { op, owner, admin, back } => { let _ = back.send(state_action(g, op, owner, admin, &mut |_| Ok(()))); }
+                        Job::State { op, owner, admin, back, .. } => { let _ = back.send(state_action(g, op, owner, admin, &mut |_| Ok(()))); }
                         _ => unreachable!("only slot, vram and state jobs are queued here"),
                     }
+                }
+                // A state prefill takes the free slot whose saved state the prefix extends the furthest, else the least
+                // recently used one, as a chat does; the decoding slots step between its forwards. While every slot is
+                // held it waits (`Sched::next_prefill`), behind the chats queued before it.
+                while let Some(j) = s.next_prefill() {
+                    let Job::State { op, owner, admin, back, .. } = j else { unreachable!() };
+                    let StateOp::Prefill { ids, .. } = &op else { unreachable!() };
+                    let Some(sl) = (0..n).filter(|&i| !s.held[i]).max_by_key(|&i| {
+                        let (sv, o) = g.slot_saved(i);
+                        (if o == owner && ids.starts_with(sv) { sv.len() } else { 0 }, std::cmp::Reverse(s.freed[i]))
+                    }) else { unreachable!("next_prefill saw a free slot") };
+                    g.use_slot(sl);
+                    let mut t0 = Instant::now();
+                    let mut between = |g: &mut GpuModel| {
+                        let end = Instant::now() + t0.elapsed();
+                        while s.decoding() > 0 && Instant::now() < end {
+                            s.take(&jobs, s.wait().min(end.saturating_duration_since(Instant::now())));
+                            if s.ready() { s.run(g); }
+                        }
+                        t0 = Instant::now();
+                        Ok(())
+                    };
+                    let r = state_action(g, op, owner, admin, &mut between);
+                    s.tick += 1;
+                    s.freed[sl] = s.tick;
+                    let _ = back.send(r);
                 }
                 // Prefill between decode steps, in the free slot whose saved state the prompt extends the furthest, else
                 // the least recently used one.
@@ -5583,6 +5666,7 @@ impl Serving {
                     adm.push((sl, s.chats.remove(j).unwrap()));
                 }
                 for (sl, _) in &adm { s.held[*sl] = false; }
+                s.chats_started(adm.len());
                 if !adm.is_empty() {
                     // Between two prefill forwards the decoding slots run for as long as the forward before took, so
                     // long prompts share the GPU with them evenly instead of stalling them.
@@ -6169,6 +6253,8 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
             };
             let tok_ms = t.elapsed().as_secs_f64() * 1e3;
             say!("request: POST /v1/state/prefill key={} prompt={} tok", if who.name.is_empty() { "open" } else { &who.name }, ids.len());
+            // Under `--parallel` the prefill may wait for a slot: `run_state` watches the connection meanwhile.
+            if let Runner::Slot(c) = &mut l.r { c.conn = w.try_clone().ok(); }
             match run_state(l, StateOp::Prefill { ids, next }, &who) {
                 Ok(mut v) => {
                     if let Some(o) = info.as_object_mut() { for (k, x) in std::mem::take(o) { v[k] = x; } }
