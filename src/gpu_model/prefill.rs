@@ -82,6 +82,14 @@ fn pack_expert_rows(off: &[usize], cpu: &[usize]) -> Vec<std::ops::Range<usize>>
     ranges
 }
 
+/// STRATA_KV_HOST: copy the first `n` K/V values of a host layer's caches into the VRAM staging pair. K and V are
+/// sized apart: under `--k q8 --v q4` a V row is about half a K row, so V's prefix is counted in V's words. Counting it
+/// in K's ran the V copy past V's cache once a prompt passed 9/17 of `--ctx` (69,391 of 131,072 positions).
+fn stage_kv(g: &dyn Backend, kc: &Buf, vc: &Buf, sk: &Buf, sv: &Buf, n: usize, hd: usize) -> anyhow::Result<()> {
+    g.dtod(kc, 0, sk, 0, (g.kv_words(n, hd) * 2).min(sk.len()))?;
+    g.dtod(vc, 0, sv, 0, (g.kv_words_v(n, hd) * 2).min(sv.len()))
+}
+
 fn adjust_cpu_frac(frac: f64, cpu: std::time::Duration, gpu: std::time::Duration) -> f64 {
     const STEP: f64 = 0.02;
     (frac + if cpu > gpu { -STEP } else { STEP }).clamp(STEP, 1.0)
@@ -1128,9 +1136,7 @@ impl GpuModel<'_> {
                     let sink_addr = sink.as_ref().map_or(0, |s| s.ptr);
                     let (kca, vca) = match &self.kv_stage {
                         Some((sk, sv)) if crate::host_attn::on_host(il) => {
-                            let bytes = (g.kv_words((self.pos + t) * kv, hd) * 2).min(sk.len());
-                            g.dtod(&kc[self.cur], 0, sk, 0, bytes)?;
-                            g.dtod(&vc[self.cur], 0, sv, 0, bytes)?;
+                            stage_kv(&**g, &kc[self.cur], &vc[self.cur], sk, sv, (self.pos + t) * kv, hd)?;
                             (sk.addr(), sv.addr())
                         }
                         _ => (kc[self.cur].addr(), vc[self.cur].addr()),
@@ -1764,11 +1770,13 @@ mod tests {
 
     struct StubBackend {
         next_addr: AtomicU64,
+        /// V words per K word: 1 like `--kv q8`, 2 for a V half K's size like `--k q8 --v q4`.
+        v_div: usize,
     }
 
     impl StubBackend {
         fn new() -> Box<dyn Backend> {
-            Box::new(StubBackend { next_addr: AtomicU64::new(0x1000) })
+            Box::new(StubBackend { next_addr: AtomicU64::new(0x1000), v_div: 1 })
         }
     }
 
@@ -1798,6 +1806,7 @@ mod tests {
             Ok((Buf::new(addr, words.max(1) * 4, v), ptr))
         }
         fn kv_words(&self, n: usize, _hd: usize) -> usize { n }
+        fn kv_words_v(&self, n: usize, _hd: usize) -> usize { n / self.v_div }
         fn kv_rows(&self) -> bool { true }
         fn rms_norm_rope_qk_rows(&self, _q: u64, _qs: usize, _qw: u64, _qo: u64, _nh: usize, _k: u64, _kw: u64, _ko: u64, _nkv: usize, _hd: usize, _eps: f32, _nr: usize, _step: u64, _base: f32, _v: u64, _kvt: u64, _nt: usize) -> anyhow::Result<()> { Ok(()) }
         fn attn_rows(&self, _q: u64, _qg: u64, _out: u64, _part: u64, _step: u64, _nh: usize, _nkv: usize, _hd: usize, _scale: f32, _nt: usize, _sink: u64, _win: usize, _kvt: u64, _splits: usize) -> anyhow::Result<()> { Ok(()) }
@@ -1929,6 +1938,19 @@ mod tests {
         let mut missed = vec![0, 1, 2, 3, 4];
         assert_eq!(split_cpu_experts(&mut missed, &off, &[0, 1], 0.4, false, false), [2, 4]);
         assert_eq!(missed, [0, 1, 3]);
+    }
+
+    /// STRATA_KV_HOST with `--k q8 --v q4`: staging a prefix past half the context copies V's bytes, not K's, out of
+    /// V's narrower cache ("dtod: 37886880 bytes out of range" at 69,645 of 131,072 positions).
+    #[test]
+    fn stage_kv_counts_v_in_v_words() {
+        let g = StubBackend { next_addr: AtomicU64::new(0x1000), v_div: 2 };
+        let (ctx, hd) = (1024, 8);
+        let (kc, vc) = (g.alloc(g.kv_words(ctx, hd) * 2).unwrap(), g.alloc(g.kv_words_v(ctx, hd) * 2).unwrap());
+        let (sk, sv) = (g.alloc(kc.len()).unwrap(), g.alloc(kc.len()).unwrap());
+        for n in [8, ctx / 2, ctx / 2 + 8, ctx] {
+            super::stage_kv(&g, &kc, &vc, &sk, &sv, n, hd).unwrap_or_else(|e| panic!("{n} of {ctx}: {e:#}"));
+        }
     }
 
     #[test]
