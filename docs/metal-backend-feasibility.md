@@ -1,0 +1,410 @@
+# Native Metal backend (`--backend metal`): feasibility
+
+Spike, 2026-12-13, on an Apple M3 Max (30-core GPU, 36 GB). This is investigation, not an implementation. It builds on
+[macos-moltenvk-results.md](macos-moltenvk-results.md) (M2 Max through MoltenVK), and the microbenchmark is in
+[`spike/metal-bench/`](../spike/metal-bench/) with its output in
+[`results-m3max.txt`](../spike/metal-bench/results-m3max.txt).
+
+## Headline
+
+A native Metal backend is feasible. It fits Strata's backend seam with no change to model code, and it can write KV
+rows that are byte-identical to the HIP/CUDA format. On this M3 Max, ggml-style Metal kernels ran:
+
+- **Q4_K mat-vec at 294 GB/s**, which is 98% of the 300 GB/s spec and **2.8× Strata's Vulkan `gemv`** (106 GB/s through
+  MoltenVK).
+- **Q4_K mat-mat at 8.4 TFLOP/s** (`simdgroup_matrix`), 1.5× Strata's `gemm_dense` through MoltenVK (5.4 TFLOP/s).
+
+Estimated whole-model speed, with Metal kernels ported from Strata's GLSL plus ggml-metal GEMMs:
+
+| | Today, M2 Max via MoltenVK | Metal estimate, M2 Max | Metal estimate, M3 Max (30c) |
+|---|---:|---:|---:|
+| Decode (`--mtp 0`) | 25–28 tok/s | 65–80 tok/s | 55–70 tok/s |
+| Prefill | 350–440 tok/s | 800–1200 tok/s | 700–1000 tok/s |
+
+Effort: an MVP that decodes only would take about 3–4 weeks. Reaching parity (prefill, MoE, MTP, tests) would take
+about 8–12 weeks for one person. The largest ongoing cost is maintenance: Strata would have a fourth set of kernels.
+
+## The model, from the GGUF header (not the shard names)
+
+I read both shards' headers at the pinned revision `d49b0dd682` with HTTP range requests (shard 1 sha256
+`3ecae346…`, shard 2 `419b9385…`). "UD-Q3_K_XL" is a mix, and none of its tensors is actually Q3_K:
+
+| Part | Type | Size |
+|---|---|---:|
+| Routed experts gate/up, 24 layers / 16 layers / layer 40 | IQ3_S / IQ4_XS / Q4_K | 5.3 / 4.3 / 0.3 GiB |
+| Routed experts down (all 41 layers) | Q4_K | 5.8 GiB |
+| DeltaNet `attn_qkv_gate`, `ssm_out`; attention q/k/v/o; hyper-connections; shared experts | Q8_0 (layer 40 Q4_K) | 1.7 GiB |
+| `output.weight` | Q6_K | 0.39 GiB |
+| `token_embd` | IQ4_NL | 0.27 GiB |
+| Router `ffn_gate_inp` (F32), QSA indexer and PLE projections (BF16), norms | F32 / BF16 | 0.16 GiB |
+| **Shard 2: `per_layer_token_embd` (the n-gram / "engram" PLE table), 160,003,584 × 128** | IQ4_NL | **10.7 GiB** |
+
+Architecture `qwen4exp`: 41 layers (30 Gated DeltaNet and 11 full attention, one every 4th layer, with QSA sparse
+attention on the compressed layers), hidden size 2048, 4 hyper-connection streams, 256 experts (8 used) of FFN size
+512 plus one shared expert, one MTP layer, and the PLE n-gram embedding on layer 1.
+
+So the kernels that matter are mat-vec and mat-mat for **IQ3_S, IQ4_XS, Q4_K, Q8_0, Q6_K and IQ4_NL**, plus BF16/F32
+mat-vec.
+
+### The disk-streamed part, and the resident working set
+
+Ed's correction is right. Shard 2 (11.5 GB) is entirely the PLE n-gram table. Strata never uploads it: the CPU reads it
+one row at a time from the mmap (`Model::ple`, src/model.rs:531). It applies `MADV_RANDOM` to it when the model does not
+fit in RAM (`weights::random_access`), and it preloads it only with `STRATA_PRELOAD_PLE=1` (src/gguf.rs:953). Each token
+reads 16 rows of 72 bytes, so only the pages that tokens hit come into the page cache, and those pages can be evicted.
+
+- **Bytes read per decoded token**: about 2.3 GiB of dense weights (every Q8_0 matrix, the hyper-connections, the
+  router, the shared experts and `output`), plus 0.48 GiB of routed experts (8 of 256 in each layer), plus the DeltaNet
+  state (≈63 MB read and the same again written) and the KV. That is about **3.1 GB a token**.
+- **Resident set for a GPU run**: shard 1, about 18 GiB of weights, plus the KV (65 MB per 8k tokens of k8v4; 4.2 GB
+  for 4 × 131k), plus 1–2 GB of scratch, plus whichever PLE pages have been touched.
+
+**Why I did not run the full model on this Mac.** It would fit a quiet 36 GB machine. This one is not quiet: at the
+time, a 16 GB Virtualization VM was running, the compressor held 16.5 GiB of physical memory, and free memory was
+about 70 MB (`vm_stat`). The MoltenVK backend copies the weights into its own allocations, so a run would take another
+18 GiB of anonymous memory. That would push other sessions into swap. I did not download the model; only the 64 MB of
+headers is in `~/models/rustingstrata/hdr/`. To get the M3 baseline when the VM is off, see
+[Follow-ups](#follow-ups-to-run-later).
+
+**What this means for Metal.** Unified memory changes how weights should be held:
+
+- Today the Vulkan backend copies each weight into a device allocation (`htod` through staging). On a Mac the bytes
+  then live twice: once in the page cache of the mmapped file (evictable, but loaded first) and once as the anonymous
+  copy.
+- Metal can wrap the mmapped GGUF directly: `newBufferWithBytesNoCopy` over page-aligned ranges, with
+  `StorageModeShared`. This is what ggml-metal does by default (`ggml-metal-device.m`, the `is_shared` path). The weights
+  then exist once, as file-backed pages. Startup needs no upload; the cost is a page fault on first touch.
+- Residency replaces copying. A buffer has to be resident while the GPU uses it (`useResource`, or better an
+  `MTLResidencySet`, macOS 15+). Resident memory counts against `recommendedMaxWorkingSetSize`, which is 28.1 GiB on this
+  36 GB machine (≈75% of RAM; `iogpu.wired_limit_mb` raises it). The 18 GiB of weights fit. Unlike CUDA's managed
+  memory, Metal has no GPU-side demand paging. A model larger than the working set therefore still needs Strata's CPU
+  expert path (`cpu_moe` and the mailbox) for cold experts, or residency managed for each group of experts.
+- The PLE table needs nothing from the GPU. It stays a CPU mmap exactly as today. `MADV_RANDOM` is the same value (1) on
+  Darwin.
+- Three host-side gaps exist on macOS today, whatever the backend:
+  - `memory::total_ram` and `available_ram` return `None` (Linux and Windows only), so `fits_ram()` is always false.
+    The page-cache policy therefore runs its "does not fit" branch even on a 64 GB Mac.
+  - `madvise` 20/21 (`MADV_COLD`/`MADV_PAGEOUT`) are Linux numbers. On Darwin they fail with `EINVAL`, harmlessly.
+  - Fix: `sysctl hw.memsize` plus `host_statistics64`. Either way the fix is worth doing.
+
+## 1. Kernel inventory and the ggml-metal map
+
+The Vulkan backend is 2,061 lines of Rust (`src/vulkan/mod.rs`) and 85 GLSL files (4,501 lines). The quant formats
+are not one kernel per type: `deq.glsl` decodes every GGUF type, chosen by specialization constants (`wspec`: ggml type
+id, super-block bytes, IQ table address). Metal function constants (`MTLFunctionConstantValues`) are the direct
+equivalent, so one MSL `deq` header can do the same job.
+
+The table lists the backend ops that `gpu_model` calls for qwen4exp (call counts from `src/gpu_model*.rs`) and the
+Vulkan kernel behind each. The ggml-metal column refers to the current llama.cpp `ggml/src/ggml-metal/kernels/*.metal`
+(MIT).
+
+| Strata op → Vulkan kernel | Role in this model | ggml-metal equivalent | Port effort |
+|---|---|---|---|
+| `gemv`/`gemvq`/`gemvq2`/`gemv_rows_n` → `gemv_q` (q8 x, int8 dot), `gemv_f` (F32/BF16) | Decode: every dense matrix | `kernel_mul_mv_{q4_K,q6_K,q8_0,iq3_s,iq4_xs,iq4_nl,bf16,f32}_f32` (float x) | Low. See numerics below |
+| `moe_gemv` → `moe_gemv_q`/`moe_gemv_f`; `moe_down_combine` | Decode: 8 experts gate/up, then down + combine | `kernel_mul_mv_id_*` (gate/up); down + combine is Strata-specific (mailbox slots, CPU experts) | Medium |
+| `gemm_dense`/`gemm`/`gemm_grouped` → `gemm_f_dp` (f16, no coopmat), `gemmi*` (int8) | Prefill: dense and per-expert tile lists (`GEMM_BM` 128) | `kernel_mul_mm_*` / `kernel_mul_mm_id_*` (`simdgroup_matrix` 64×32 tiles; `map0` routing) | Medium: ggml's dequant + MMA core, Strata's tile lists |
+| `dequant` | Some fallbacks | `kernel_get_rows_*`, dequantize.h | Low |
+| `quant_xq`, `swiglu_q`, `rms_norm_q` (fused q8 of x) | Feeding the int8 gemv | none (ggml mul_mv reads f32 x) | Low (drop or keep, see numerics) |
+| `attn_decode_q` / `attn_rows` → `attn_decode` + `attn_merge` | Decode over the q8/q4 KV, split-K | `kernel_flash_attn_ext_vec_*` (q8_0/q4_0 KV) | Medium: **Strata's KV row layout differs from ggml's blocks** (values then scales, not 34-byte blocks) |
+| `attn_prefill_m(_at)`/`attn_prefill_gather` → `attn_prefill_{64,128,256,tile,dp}` | Prefill attention (hd 256), QSA-masked | `kernel_flash_attn_ext_*` (`simdgroup_matrix`) | Medium–high (KV layout, QSA mask, hd 256 within 32 KB) |
+| `kv_store`, `rms_norm_rope_kv`, `rms_norm_rope_qk(_rows)` | K/V rows into the cache (fused norm + RoPE + quantise) | `kernel_set_rows_*`, `kernel_rope_multi` | Low. **Strata-specific layout**, verified byte-exact below |
+| `rope_neox`/`rope_mrope` | RoPE, sections [11,11,10,0] | `kernel_rope_neox`, `kernel_rope_multi` | Low (f32 angles, as the MoltenVK `spv_nof64` build already does) |
+| `rms_norm`, `l2_norm`, `norm_gate(_q/_sig)`, `add`, `swiglu` | Norms, gated norm, residual | `kernel_rms_norm(_mul_add)`, `kernel_l2_norm`, `kernel_swiglu`, binbcast | Low |
+| `deltanet`/`deltanet_strided`/`deltanet_rows` → `deltanet` | Gated DeltaNet scan (decode, prefill, batched slots, MTP snapshots) | `kernel_gated_delta_net` | Low–medium: port Strata's (state f32 `[v head][dv][dk]`, snapshots every `SNAP_STRIDE`) rather than adopt ggml's layout |
+| `conv_silu`/`conv_silu_rows`/`conv_seq` → `conv_silu`, `conv_seq`, `conv_state` | DeltaNet short conv (k 4) and its state | `kernel_ssm_conv_f32_f32(_batched)` | Low |
+| `ssm_gates` | softplus/sigmoid gates | (inline in ggml) | Trivial |
+| `router_topk`, `moe_route`, `moe_combine(_seq)`, `moe_prefetch` | Routing, expert slot table, host mailbox for CPU experts | `kernel_argsort`/`top_k`, `mul_mm_id_map0` | Medium. **Strata-specific** (expert placement, mailbox) |
+| `hc_mix(_q)`, `hc_write(_norm)`, `hc_silu`, `rms_norm_streams` | qwen4exp hyper-connections | none | Low (elementwise and reductions) |
+| `ple_gate`, `ple_conv` | PLE block (the GPU half; the table rows come from the CPU) | none | Low |
+| `qsa_pool`, `qsa_select` → `qsa_pool`, `qsa_score`, `qsa_select`; `attn_sel` | QSA sparse-attention indexer and selected-row attention | `kernel_lightning_indexer` (similar idea) | Medium. **Strata-specific** |
+| `hadamard` | Only for Hadamard-rotated GGUFs (`config::Hadamard`), not this file | `kernel_fwht` | Defer |
+| `argmax_rows`, `topk_rows` | Greedy and top-k sampling | `kernel_argmax`, `kernel_argsort` | Trivial |
+| `lora_rows` | Only with LoRA | — | Defer |
+| turbo KV (`tq.glsl`, `kv_turbo.rs`) | `--kv turbo*`, which the live HIP server uses | none | **Vulkan refuses it already.** The hd 128 prefill needs 64,000 B of shared memory, over Apple's 32 KB. Defer, and hand off in k8v4 |
+
+Summary: of about 40 kernels, ggml-metal has a close equivalent for the 15 or so heavy ones (mat-vec, MoE mat-vec, GEMM
+and MoE GEMM for all six quant types, flash attention, DeltaNet, conv, RoPE, norms). About 15 are small
+qwen4exp/Strata-specific kernels (hyper-connections, PLE, QSA, gates, slot routing) that port mechanically from GLSL.
+Five need real design work: attention over Strata's KV layout (decode and prefill), MoE down + combine with the CPU
+mailbox, the GEMM tile lists, QSA selection, and turbo KV (deferred).
+
+**Porting GLSL to MSL is mostly mechanical:**
+
+| GLSL | MSL |
+|---|---|
+| `buffer_reference` pointers | `device T*` fields in the argument struct |
+| push constants | `setBytes` |
+| `constant_id` | `[[function_constant]]` |
+| `subgroup*` | `simd_*` |
+| `shared` | `threadgroup` |
+| `barrier()` | `threadgroup_barrier` |
+
+The IEEE helpers (`fdiv`, `sqrt_`, `expf_`, `f2h`) port unchanged; the microbenchmark ports `fdiv` and `f2h`.
+
+**Numerics choice for mat-vec.** Strata's `gemv_q` quantizes x to int8 and uses packed int8 dot products, the CUDA
+numerics that `tests/kernels.rs` compares bit for bit across backends. Apple GPUs have no int8 dot. MoltenVK emulates
+it, and that is most of the 3× gemv gap measured below.
+
+Two options:
+
+- **ggml's float-x mat-vec**: fastest, but it changes the numerics, so the cross-backend bit-identity tests would need
+  a tolerance for Metal.
+- **Strata's q8-x semantics in float arithmetic**: int8 × int4/int8 products summed over a block stay below 2^24, so
+  f32 FMAs reproduce the integer dot exactly.
+
+I recommend the second as the default. It keeps `tests/kernels.rs` meaningful. Since the op is bandwidth-bound it should
+cost little, but I did not measure that; it is the first thing Phase 1 should check.
+
+## 2. Host side
+
+**The seam.** `trait Backend` in `src/backend.rs` has about 150 methods, most with default bodies that bail out with
+"not implemented". Every op takes `u64` device addresses, and a `Buf` is an address plus an `Arc` owner, so model code
+never sees backend types. `backend::open` matches `"cuda" | "vulkan" | "hip"`. A Metal backend is a new
+`src/metal/mod.rs` implementing `Backend` (mirroring `Vk`), one more match arm, and `#[cfg(target_os = "macos")]`.
+
+**Device addresses map directly.** Metal 3 gives every `MTLBuffer` a `gpuAddress`. A kernel can take a constant
+struct of `device T*` fields set from those addresses through `setBytes`, which is the pattern the spike's kernels use
+(`MvArgs`/`MmArgs`/`KvArgs`). It works, and it matches Vulkan's push constants holding buffer device addresses.
+
+Buffers reached only through such pointers must be resident:
+
+- In the spike: `useResource` once per encoder.
+- In the backend: one `MTLResidencySet` holding every allocation, attached to the queue, as ggml-metal does with a
+  keep-alive thread.
+- This removes the cost that made MoltenVK slow, where `encodeGPUAddressableBuffers` called `useResource` on every
+  buffer at every dispatch.
+
+**Buffer model on unified memory.** All allocations are `StorageModeShared`:
+
+- `htod`, `dtoh` and `dtod` become `memcpy` on `contents()` (after a wait, or with a blit for ordering), and staging
+  rings disappear.
+- `alloc_host`, `host_buf` and `host_mailbox` are the same kind of allocation, so the mailbox the CPU-expert path polls
+  is just shared memory.
+- `pin_host` is a no-op, or better, it means wrapping weights without copying (see above).
+- `mem_info` reports `recommendedMaxWorkingSetSize - currentAllocatedSize`.
+- **Expert offload changes meaning**: on a 64 GB Mac all 10,240 experts are already resident under MoltenVK. With
+  no-copy weights, "VRAM slots" are simply the resident working set, and the CPU path is needed only past it.
+
+**Command encoding and barriers.** `MTLDispatchTypeSerial` (the default) runs dispatches in order with their writes
+visible, so the backend needs no barriers at all. That is exactly the MoltenVK finding, without the encoder restarts.
+`batch()` maps to a concurrent encoder with `memoryBarrierWithScope:buffers` between dependent groups (ggml-metal uses
+`MTLDispatchTypeConcurrent`).
+
+`graph()` (record once, replay) can begin as re-encoding every time:
+
+- Encoding 1,700 dispatches, each with its own pipeline and argument bytes, costs **130 µs of CPU** (measured).
+- A commit-and-wait round trip costs 137 µs.
+- Indirect command buffers can come later if profiling says so.
+
+`beside`/`htod_side` can use a second `MTLCommandQueue` with `MTLSharedEvent` for the mark/wait pairs.
+
+**Building MSL.** Compile at runtime, as the CUDA backend does with NVRTC:
+
+- `newLibraryWithSource` with `MTLMathMode::Safe` and function constants; Metal caches compiled shaders on disk.
+- Measured cost: this spike's 400 lines compiled in 542 ms cold and 1 ms warm.
+- A prebuilt `.metallib` needs the `metal` compiler, which ships with Xcode (or the downloadable Metal toolchain), not
+  the Command Line Tools. This Mac has only the CLT, so `xcrun metal` is missing, which settles the build-time option
+  for many contributors.
+- Embed the `.metal` sources with `include_str!`, as the SPIR-V is embedded today.
+
+**Crate choice.** Use `objc2-metal` (0.3.2), which this spike uses:
+
+- It is generated from Apple's headers and covers Metal 3 and Metal 4, including the `MTL4*` command buffers and
+  residency sets.
+- It is maintained as part of the objc2 project.
+- `metal` (metal-rs, 0.33) is officially deprecated in favour of `objc2-metal` by its maintainers (gfx-rs).
+- Most calls are `unsafe`. A thin wrapper like the spike's `Gpu`/`B` hides that.
+
+## 3. Performance ceiling
+
+### Measured on this M3 Max (`spike/metal-bench`, random-weight Q4_K at real shapes)
+
+The Metal kernels are ggml-metal's `kernel_mul_mv_q4_K_f32` and `kernel_mul_mm` (Q4_K dequant, `simdgroup_matrix`),
+adapted to take a pointer struct and an expert-id indirection. Correctness was checked against Strata's CPU
+`quant::dequant_row`. Times are GPU timestamps; Vulkan times are wall clock around a sync.
+
+| Op (shape) | Metal (native) | Strata Vulkan on MoltenVK | Ratio |
+|---|---:|---:|---:|
+| Q4_K mat-vec, 131072 × 2048 (blk.40 `ffn_gate_exps` as one matrix, 144 MiB) | 513 µs, **294 GB/s** | 1418 µs, 106 GB/s (`quant_xq` + `gemv_q`) | 2.8× |
+| MoE mat-vec gate/up, 8 × [512 × 2048] | 16.6 µs, 284 GB/s | — | |
+| MoE mat-vec down, 8 × [2048 × 512] | 21.9 µs, 215 GB/s | — | |
+| Q4_K mat-mat, 8192 × 2048 × 512 positions | 2.06 ms, **8.4 TFLOP/s** | 3.16 ms, 5.4 TFLOP/s (`gemm_f_dp`) | 1.5× |
+| Grouped (MoE prefill) 256 × [512 × 2048] × 64 positions | 4.06 ms, 8.5 TFLOP/s | — | |
+
+| Peak / overhead probe | M3 Max |
+|---|---:|
+| Streaming read (1 GiB) | 288 GB/s (spec 300) |
+| `simdgroup_matrix` f16 FMA from registers | 9.4 TFLOP/s |
+| `simdgroup_matrix` bf16 FMA from registers | 9.5 TFLOP/s |
+| A dependent dispatch in one serial encoder (tiny kernel) | ≤ 2.0 µs (1,700 = 3.4 ms) |
+| Command buffer commit + wait | 137 µs |
+
+Correctness:
+- Mat-vec matches the CPU dequant to a relative error of 4e-7.
+- Mat-mat matches to 9e-4, because x is rounded to f16, as `gemm_f_dp` does too.
+- Strata's Vulkan `gemm_dense` output equals the Metal `mm_q4k` output exactly (max error 0).
+- Strata's `gemv` differs by 2% of the output's scale, as expected from its int8 x.
+
+What this says:
+- **Decode on Metal is bandwidth-bound and gets close to peak.** The MoltenVK `gemv` reaches about a third of it,
+  which matches 25–28 tok/s on the M2 (about 80 GB/s of a 400 GB/s part).
+- **Prefill's dense GEMM is not the main gap.** MoltenVK's `gemm_f_dp` already reaches 5.4 TFLOP/s here, so the
+  M2's 20%-of-peak prefill comes mostly from elsewhere. Likely causes:
+  - Experts get about 64 positions each per 2048-token chunk, but Strata's tiles are 128 (`GEMM_BM`), so half of every
+    expert tile is wasted. ggml's are 32.
+  - The serial DeltaNet scan over T tokens.
+  - Attention.
+  - The dispatch and encoder overheads.
+  Native `simdgroup_matrix` adds 1.5× on top.
+
+### Whole-model estimate
+
+**Decode.**
+- The traffic is about 3.1 GB a token (from the tensor table above). At the measured 290 GB/s that is 10.9 ms on the
+  M3 Max.
+- Small expert matrices run below peak (215–285 GB/s), adding about 15%.
+- About 1,700 dependent dispatches add up to 3.4 ms at worst; fusion and a concurrent encoder recover part of that.
+- **M3 Max (30c): 15–17 ms, so 55–70 tok/s.**
+- **M2 Max (400 GB/s, about 360 achievable): 65–80 tok/s.**
+- `--mtp 1` adds 10–15%, as it did on MoltenVK.
+- For comparison, the Linux RX 9070 XT does 88–93 tok/s on HIP.
+
+**Prefill.**
+- The matmuls are about 5.7 GFLOP a token, and the doc's whole-forward figure is ~6.6 GFLOP.
+- At the measured 8.4 TFLOP/s, the GEMMs alone would allow 1,470 tok/s on the M3 Max.
+- DeltaNet, attention, routing and small ops typically cost 30–50%.
+- **M3 Max: 700–1,000 tok/s.**
+- **M2 Max (38 cores against 30 at similar clocks, so about 1.25× the compute): 800–1,200 tok/s.**
+- That is 2–3× today's 350–440.
+
+These estimates sit in the range llama.cpp's Metal backend is commonly reported to reach on similar A3B MoE models
+(Qwen3-30B-A3B Q4_K_M) on M2/M3 Max. They are not measured on this model.
+
+## 4. M3 vs M2
+
+Measured here: `name` Apple M3 Max, `architecture` applegpu_g15s, families Apple7/8/9, Metal3 and Metal4, 32,768 B
+threadgroup memory, 1024 threads per threadgroup, unified memory, 28.1 GiB recommended working set.
+
+| | M2 Max (Ed's, 38c) | M3 Max (this one, 30c) | What it changes |
+|---|---|---|---|
+| GPU family | Apple8 | Apple9 | Nothing the spike's kernels use. Both have `simdgroup_matrix` (Apple7+), simd shuffles and reductions, and `gpuAddress` (Metal 3) |
+| Threadgroup memory | 32 KB | 32 KB (queried) | The same limit that rules out `gemmi_dp` and turbo prefill under MoltenVK. ggml's 64×32 GEMM tile uses 6 KB, its flash attention fits |
+| Dynamic caching | No: registers and threadgroup memory are allocated for the worst case at launch | Yes: allocated as used | **Occupancy is less sensitive to register pressure on M3.** A register-heavy kernel (8 f32 accumulator tiles per simdgroup) that runs well here can lose occupancy on M2. Tune on M2 |
+| bf16 | MSL `bfloat` compiles on Apple6+ (ggml-metal enables it there); no evidence of fast bf16 ALUs | bf16 MMA 9.5 TFLOP/s ≈ f16 | Irrelevant for this model (67 MB of BF16 tensors). f16 is the reduced-precision type everywhere |
+| Integer dot product | none | none | Same on both: float-x or float-emulated int8 mat-vec |
+| ALU issue | | FP32, FP16 and integer can issue concurrently (Apple's M3 claim) | Dequant-heavy kernels (IQ3_S grids) may be relatively faster on M3 |
+| Bandwidth | 400 GB/s | 300 GB/s (288–294 measured) | Decode scales with it: the M2 Max should decode about 1.2–1.3× faster than this M3 Max |
+| FP16 compute | ~1.25× this M3 (38 vs 30 cores, ~1.4 GHz) | 9.4 TFLOP/s measured | Prefill: the M2 Max is ahead too |
+| Tensor API (`mul_mm_tensor`, Metal 4 `matmul2d`) | No | No (Metal4 family, but not Apple10) | ggml enables it only on M5/A19. Out of scope |
+
+What an M3 result tells us about the M2:
+- **It does show** that the approach works: the pointer struct, residency, runtime compile, and byte-exact KV. It also
+  shows the kernel-level efficiency of bandwidth-bound mat-vec, which depends little on occupancy.
+- **It does not show** the M2's absolute numbers, or how GEMM and attention kernels behave there without dynamic
+  caching. Those need the follow-up run on the M2.
+
+## 5. KV and slot compatibility
+
+**Confirmed for KV rows.** The spike ports Strata's q8 K / q4 V writer (`kv_put` in common.glsl; CUDA `kv_put`) to MSL
+(`kv_put_q8q4`) and compares it, byte for byte, with a CPU reference of the CUDA rule. The rule is: an IEEE f32 divide
+by `amax/127` (or `amax/7`), `roundf`, the nibble `q+8`, and the scale as f16, rounded to nearest even. The test covers
+65,536 rows × hd 256, at mixed magnitudes and with exact ties:
+
+| Compile mode | Divide | K bytes differing | V bytes differing |
+|---|---|---:|---:|
+| `MTLMathMode::Safe` | ported `fdiv` | 0 / 17,825,792 | 0 / 9,437,184 |
+| `MTLMathMode::Safe` | plain `/` | 0 | 0 |
+| `MTLMathMode::Fast` | ported `fdiv` | 0 | 0 |
+| `MTLMathMode::Fast` | plain `/` | 20 | 42 |
+
+So given the same input, a Metal backend writes the same KV bytes as HIP/CUDA. Two rules make that hold: compile with
+safe math or keep the GLSL `fdiv` helper (as Vulkan already does for its own reasons), and port `f2h` rather than rely
+on `half(x)`. The row layout and `kv_mode_words` are shared code, so the sizes match by construction.
+
+**Slot files.** `save_slot`/`write_states` write raw KV rows plus the DeltaNet conv state and recurrent state, the QSA
+and PLE rings and the MTP row, all plain f32/f16 buffers. The HIP → MoltenVK handoff already restores across backends
+([macos-moltenvk-results.md](macos-moltenvk-results.md)).
+
+A Metal backend keeps that property if its kernels keep Strata's buffer layouts:
+- DeltaNet state is f32 `[v head][dv][dk]`, with snapshots every `SNAP_STRIDE` tokens.
+- Conv state is `[channel][tap]`.
+
+That argues for porting `deltanet.comp` rather than adopting `kernel_gated_delta_net`'s layout. Otherwise
+`save_slot`/`restore` would need a transpose.
+
+Caveats from the earlier spike still hold: the fingerprint names row sizes, not the KV mode, and the format version is
+not bumped. Also, the continuation after a restore is coherent but not token-for-token what the Linux box would produce,
+since every later token runs the Mac's kernels.
+
+## 6. Effort and plan
+
+Sizes assume one person who knows Strata, porting with AI help. Most of the work is translating 30-plus GLSL kernels and
+proving parity, not new design.
+
+| Phase | Contents | Size | Exit test |
+|---|---|---|---|
+| 0. Scaffold | `src/metal/` on `objc2-metal`; device, shared `Buf` (`gpuAddress` + owner), residency set; `run(name, constants, grid, args)` like `Vk::run`; pipeline cache; runtime MSL compile; `backend::open("metal")`; `preflight`; macOS `memory.rs` | 3–5 days | `rustingstrata check --backend metal` |
+| 1. Decode MVP | `deq` for all six quant types + BF16/F32 with IQ tables; `gemv_q`/`moe_gemv_q` (exact q8-x semantics, float FMAs); `moe_route`/`moe_down_combine`/`moe_combine`; norms, RoPE (mrope), `kv_store`; `attn_decode` + `attn_merge` on Strata's KV; `deltanet`, `conv_silu`, `ssm_gates`, `norm_gate`, `hc_*`, `ple_*`, `qsa_*`, `attn_sel`, `argmax`. Prefill can fall back to step-by-step decode | 2–3 weeks | Greedy `generate` matches MoltenVK's for 256 tokens; `tests/kernels.rs` passes on metal; ≥55 tok/s on the M2 |
+| 2. Prefill | `gemm`/`gemm_dense`/`gemm_grouped` on ggml's `mul_mm`/`mul_mm_id` core with Strata's tile lists (consider 64- or 32-position expert tiles); `attn_prefill*` with `simdgroup_matrix` on Strata's KV and QSA masks; `conv_seq`/`conv_state`; `deltanet_strided` snapshots | 2–3 weeks | ≥2.5× MoltenVK prefill on the M2; byte-identical slot save after prefill vs decode-only |
+| 3. Memory / MoE / offload | No-copy mmap weights (`newBufferWithBytesNoCopy`, page-aligned ranges in `GpuModel::load_part`); the working-set budget instead of VRAM; the CPU-expert mailbox for models past the working set; second queue + `MTLSharedEvent` for `beside`; concurrent encoder for `batch` | 1–2 weeks | 35B-A3B loads on a 36 GB Mac without a second copy; a model larger than RAM still runs |
+| 4. MTP and `--parallel` | MTP head (same kernels), `verify_rows`, `step_batch`/`deltanet_rows`, snapshot rollback | 3–5 days | `--mtp 1` matches `--mtp 0` greedy output; 4 parallel slots |
+| 5. Parity and hardening | HIP ↔ Metal slot handoff test (both directions); cross-backend kernel tests; fusion where dispatch count dominates; M2 occupancy pass; Instruments/Metal System Trace profiling notes (no per-dispatch timestamps on Apple GPUs, as under MoltenVK); docs | 1–2 weeks | Handoff round trip; speeds in BENCHMARKS.md |
+
+**Total: about 8–12 weeks to parity, with a usable decode-only backend after 3–4.**
+
+### Risks
+
+1. **Maintenance.** A fourth backend has to track every new op. Upstream adds kernels with each model, and there are
+   85 GLSL files already. Mitigation: implement only what Apple-relevant models need, and leave the rest bailing out
+   with "not implemented", as Vulkan does for turbo.
+2. **Numerics and the test contract.** Cross-backend tests compare bit for bit. ggml's float-x kernels would break them,
+   so mat-vec should keep Strata's int8 semantics, emulated exactly in f32. The spike did not measure what that costs on
+   Apple.
+3. **Dispatch-bound decode.** At up to ~2 µs a dependent dispatch, 1,700 dispatches cost as much as 30% of a token. The
+   decode ceiling depends on fusing ops (norm + quantise + gemv, gate/up/SwiGLU) and on concurrent encoding.
+4. **M2 behaviour without dynamic caching.** GEMM and attention kernels tuned on M3 may lose occupancy on M2. All tuning
+   should be validated there.
+5. **Memory on 36 GB Macs.** 18 GiB of weights against a 28 GiB working set fits only with no-copy weights and a
+   reasonably idle machine. With copied weights (today's MoltenVK path) the pressure doubles.
+6. **Turbo KV.** It cannot be shared: Apple's 32 KB limit hits the turbo prefill just as it does under MoltenVK. The
+   handoff therefore stays k8v4. HIP runs k8v4 at the same speed as turbo3 (measured earlier), so this costs 2× KV memory
+   on Linux, not speed.
+7. **Toolchain.** Runtime compile avoids needing Xcode, but a first run compiles the whole kernel set (expect a few
+   seconds; Metal caches it afterwards). `objc2-metal` is 0.x, so expect API churn on upgrades.
+8. **A cheaper alternative exists for part of the gain.** The 3× decode gap is mostly the emulated int8-dot `gemv_q` on
+   MoltenVK. A float-x GLSL mat-vec in the existing Vulkan backend might recover a good share of decode at a fraction of
+   the cost. It would not get `simdgroup_matrix` prefill, residency control or no-copy weights. That makes it worth a
+   1–2 day experiment before Phase 1, as a fallback and a yardstick.
+
+## Follow-ups to run later
+
+**M2 Max data point** (when the M2 is free, on `edwardbeech@192.168.137.111`; needs `brew install molten-vk
+vulkan-loader` already there). The run takes about 30 s and needs about 2.5 GB:
+
+```bash
+cd ~/RustingStrata && git fetch && git checkout metal-backend-feasibility
+cd spike/metal-bench && cargo build --release
+export DYLD_LIBRARY_PATH=/opt/homebrew/lib VK_ICD_FILENAMES=/opt/homebrew/opt/molten-vk/etc/vulkan/icd.d/MoltenVK_icd.json
+./target/release/metal-bench | tee results-m2max.txt
+```
+
+What to compare against this Mac:
+- Mat-vec GB/s against 400.
+- `peak_mma_f16` and `mm_q4k` TFLOP/s (the occupancy question).
+- Whether `peak_mma_bf16` compiles and how fast it runs.
+- Dispatch overhead.
+- That KV parity is still 0 bytes.
+
+**M3 Max full-model baseline through MoltenVK** (only with the 16 GB VM stopped and ~25 GB free). Download the pinned
+files (sha256 `3ecae346a732f093669d01389afa4f2c3a2cf5cc0642a4fc58e4cc2733050967` and
+`419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4`):
+
+```bash
+mkdir -p ~/models/rustingstrata && cd ~/models/rustingstrata
+for i in 1 2; do curl -LO "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/d49b0dd682/UD-Q3_K_XL/Qwen4-35B-A3B-UD-Q3_K_XL-0000$i-of-00002.gguf"; done
+shasum -a 256 *.gguf
+export DYLD_LIBRARY_PATH=/opt/homebrew/lib VK_ICD_FILENAMES=/opt/homebrew/opt/molten-vk/etc/vulkan/icd.d/MoltenVK_icd.json
+rustingstrata bench --gpu --backend vulkan --k q8 --v q4 --ctx 8192 --model Qwen4-35B-A3B-UD-Q3_K_XL-00001-of-00002.gguf
+```
+
+Then check `vm_stat` for swap-outs during the run. If it swaps, the number does not mean anything.

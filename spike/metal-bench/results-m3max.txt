@@ -1,0 +1,43 @@
+  MSL runtime compile (MTLMathMode(0)): 1 ms
+  MSL runtime compile (MTLMathMode(2)): 0 ms
+== Device
+  name: Apple M3 Max
+  architecture: applegpu_g15s
+  families: Apple7 Apple8 Apple9 Metal3 Metal4
+  unified memory: true
+  max threadgroup memory: 32768 B
+  max threads per threadgroup: 1024x1024x1024
+  recommended max working set: 28.1 GiB
+  max buffer length: 21.1 GiB
+  current allocated: 0.5 MiB
+== Peaks
+  streaming read (1 GiB x 5): 288 GB/s
+  peak_mma_f16: 9.42 TFLOP/s
+  peak_mma_bf16: 9.53 TFLOP/s
+== Dispatch overhead (serial compute encoder)
+  1 tiny dispatches: 5.0 us total, 5.04 us each
+  1700 tiny dispatches: 3403.0 us total, 2.00 us each
+  command buffer commit + wait round trip: 137 us
+  CPU encode of 1700 dispatches (pso + setBytes + dispatch each): 130 us
+== Q4_K mat-vec (decode)
+  dense 131072x2048 correctness vs CPU dequant: max rel err 4.39e-7 (512 rows)
+  dense 131072x2048 (144 MiB): 513.0 us, 294 GB/s
+  moe gate/up 8x[512x2048]: 16.6 us/dispatch, 284 GB/s effective, rel err 3.11e-7
+  moe down 8x[2048x512]: 21.9 us/dispatch, 215 GB/s effective, rel err 2.46e-7
+== Q4_K mat-mat (prefill, simdgroup_matrix)
+  dense 8192x2048 x 512 correctness: max rel err 8.66e-4 (256 samples; x rounded to f16)
+  dense 8192x2048 x 512: 2.06 ms, 8.36 TFLOP/s
+  grouped 256 x [512x2048] x 64: 4.06 ms, 8.46 TFLOP/s (one gate projection of a 2048-token chunk, 8 experts a token)
+== KV row parity (q8 K / q4 V, hd 256) vs CPU reference of the CUDA/HIP writer
+  safe math, fdiv (ported helper): K bytes differing 0 of 17825792, V bytes differing 0 of 9437184
+  safe math, plain '/': K bytes differing 0 of 17825792, V bytes differing 0 of 9437184
+  fast math, fdiv (ported helper): K bytes differing 0 of 17825792, V bytes differing 0 of 9437184
+  fast math, plain '/': K bytes differing 20 of 17825792, V bytes differing 42 of 9437184
+== Same ops through Strata's Vulkan backend (MoltenVK)
+[13:54:36] vulkan device 0: Apple M3 Max
+[13:54:36] vulkan: no shaderFloat64; f32 RoPE / reciprocal kernels (spike)
+  device: Apple M3 Max
+  gemv vs Metal mv_q4k: max rel err 1.88e-2 (Strata quantizes x to q8 first)
+  gemv 131072x2048 (144 MiB): 1418.3 us, 106 GB/s (wall clock incl. submit)
+  gemm_dense vs Metal mm_q4k: max rel err 0.00e0
+  gemm_dense 8192x2048 x 512: 3.16 ms, 5.44 TFLOP/s (wall clock)

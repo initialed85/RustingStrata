@@ -1,0 +1,22 @@
+[package]
+name = "metal-bench"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "Metal backend feasibility spike: Q4_K mat-vec / mat-mat microbenchmarks against Strata's Vulkan (MoltenVK) kernels"
+
+# Standalone: not part of the rusting_strata crate or its build.
+[workspace]
+
+[dependencies]
+anyhow = "1"
+half = "2"
+objc2 = "0.6"
+objc2-foundation = "0.3"
+objc2-metal = "0.3.2"
+# For the CPU reference dequant (quant::dequant_row) and the Vulkan comparison (backend::open("vulkan")).
+rusting_strata = { path = "../.." }
+
+[profile.release]
+opt-level = 3
+debug = 1
