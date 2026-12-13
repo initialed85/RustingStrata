@@ -60,6 +60,7 @@ previous build's greedy output, and none changed it by a byte.
 | `43f02d4` | Portability enumeration and subset, optional f64 with the f32 kernels (`tools/gen_spirv_nof64.sh`), fixed 32-lane subgroups | does not start → runs |
 | `e1d6cea` | UMA host memory; device buffers ≤ 64 MiB carved from 1 GiB chunks on portability devices (`STRATA_VK_NO_ARENA=1` turns it off) | 3.9 → 11.5 tok/s |
 | `4e10f23` | `MVK_CONFIG_USE_METAL_ARGUMENT_BUFFERS=0` by default on macOS; `STRATA_VK_COUNT=1` barrier counter | 12.0 → 28.2 tok/s |
+| `c826cdc` | Vulkan `host_buf`: each `--parallel` slot's saved state in host-visible memory, as HIP and CUDA do | Mac unchanged (25.5 tok/s in the server); RX 9070 XT Vulkan below |
 
 **Why the arena helps.** `sample` showed half of every token inside `vkQueueSubmit`, in
 `MVKDevice::encodeGPUAddressableBuffers`: MoltenVK calls `useResource` for every buffer-device-address buffer on
@@ -135,13 +136,13 @@ the Mac easily. On the Linux box, under Vulkan, it sits in VRAM and leaves room 
 - **Mac prefill** is 3–5× slower than Linux and compute-bound in `gemm_f_dp`. MoltenVK exposes no cooperative
   matrix, although Metal has `simdgroup_matrix`, and the int8 GEMM needs more than 32 KB of shared memory. A native
   Metal or `simdgroup_matrix` path, or a 32 KB `gemmi_dp` variant, are the obvious levers.
-- **Linux Vulkan residency**: `STRATA_KV_HOST=all` did not keep the k8v4 KV out of VRAM there ("8455 MB for weights
-  and state"). Worth checking why before Linux Vulkan is used in service.
+- **Linux Vulkan residency** (answered in the next section): the KV did go to host RAM; the VRAM went on each
+  `--parallel` slot's saved state, which Vulkan had no `host_buf` for. Fixed in `c826cdc`.
 - **Exactness of the handoff**: the two machines produce different (but each self-consistent) numerics. A KV
   handoff moves the exact bytes, but the Mac's continuation will not match what the Linux box would have produced
   token for token.
-- **Binary versions**: the Linux box runs its own tree (`5f90abb`), the Mac this branch. Any handoff needs one
-  KV/slot file format on both, so both should run the same commit.
+- **Binary versions**: the Linux box runs its own tree (`5f90abb`), the Mac this branch, and their slot files
+  differ (next section). A handoff needs the same commit on both.
 
 ## Next steps: KV cache export and import
 
@@ -158,3 +159,121 @@ natural handoff path, and why both machines need the same `--kv`. To do:
 4. Wrap it in the compactor flow: Linux exports, the Mac imports and compacts, and the summary goes back.
 
 Importing matters because re-prefilling 100k tokens on the Mac takes about 5 minutes at ~350 tok/s.
+
+Steps 1 and 2 were done in the follow-up below: the restore works across backends.
+
+## Follow-up (same day): MTP, int8 GEMM, host KV on HIP, Vulkan `host_buf`, and a real slot handoff
+
+### MTP on the Mac
+
+`--mtp N` drafts N tokens per step from the model's MTP head. The UD-Q3_K_XL file has one (`info`: `n_nextn: 1`).
+Runs: `generate`, k8v4, 1 slot, greedy, 256 tokens. The summarisation prompt is 3.5k tokens of `docs/USAGE.md`
+plus "overview and the ten most important flags" (the compactor's kind of job).
+
+| Prompt | `--mtp 0` | `--mtp 1` | `--mtp 2` | `--mtp 3` |
+|---|---:|---:|---:|---:|
+| Code (an LRU cache module with tests) | 27.1 tok/s | **30.9** (92% of drafts accepted) | 30.9 (69%) | 24.9 (50%) |
+| Prose (a short story) | 27.2 | **29.3** (71%) | 25.6 (49%) | 21.0 (35%) |
+| Summarise 3.5k tokens | 25.6 | **29.9** (94%) | 28.7 (70%) | 23.4 (51%) |
+
+Greedy output is byte-identical to `--mtp 0` in all nine MTP runs. `--mtp 1` is the setting to use: +8–17%. A
+verify step on MoltenVK costs nearly a full step, so deeper drafts lose more to rejections than they gain.
+
+**Why MTP and `--parallel` do not mix.** It is a restriction in the code, not a numerical one, and not just a speed
+choice:
+- `resolve_flags` (src/main.rs:1590) turns drafts off whenever `--parallel > 1`.
+- The draft machinery is single-sequence: `MtpHead` holds one `pos`, `step_buf` and `saved_x` for the model
+  (src/gpu_model.rs:594-602).
+- The DeltaNet snapshots used to roll back rejected drafts are model-wide (`nsnap`, src/gpu_model.rs:776).
+- Batched multi-slot decode (`step_batch`) has no verify path.
+
+Making them work together would need per-slot draft state and a batched verify. With several slots already sharing
+a forward, the gain would also be smaller.
+
+### int8 GEMM on Apple: not worth it
+
+`gemmi_dp` (the int8 prefill GEMM without cooperative matrices) double-buffers a 128-position X tile and 64 weight
+rows in shared memory:
+
+| Buffer | Bytes |
+|---|---:|
+| `xq` | 20,480 |
+| `wq` | 10,240 (KS = 32 types), or 18,432 (KS = 16 types such as Q3_K, padded rows) |
+| scales | 10,240 |
+| **Total** | **40,960** (49,152 for KS = 16) |
+
+Halving the X tile fits KS = 32 types in 32 KB but not the padded KS = 16 ones, and the host's tile grid assumes
+128 positions, so it is not a small change. More importantly, it would not be faster on this GPU:
+- The M2 reports `integerDotProduct4x8BitPackedSignedAccelerated = false`, so MoltenVK emulates each
+  `dotPacked4x8EXT` with unpacks and 32-bit integer multiplies. Apple GPUs run those at a fraction of the FMA rate.
+- The f32/f16 FMA path (`gemm_f_dp`) is the fast one. Prefill now runs at ~2.9 TFLOP/s (440 tok/s × ~6.6 GFLOP a
+  token), about 20% of the M2 Max's peak.
+- The lever is the float GEMM: a `simdgroup_matrix` (Metal) path, or better tiling and occupancy of `gemm_f_dp`,
+  whose 29.7 KB of shared memory allows one workgroup per core at a time. Not an int8 variant.
+- No bf16 either: MoltenVK exposes no `VK_KHR_shader_bfloat16`, and the M2 GPU has no bf16 arithmetic. f16
+  (`shaderFloat16 = true`) is the fast reduced-precision path.
+
+### Is a slot file portable between HIP and Vulkan?
+
+By the code, yes, for the same commit and `--kv`:
+- **KV rows**: both backends size them with the same `kv_mode_words` (src/cuda/mod.rs:296).
+- **q8 row**: hd int8 values, then hd/32 f16 scales: CUDA/HIP `kv_put` at src/cuda/kernels.cu:4822+ (`r = e / hd *
+  (hd + hd / 16)`), mirrored by the Vulkan `kv_put` at src/vulkan/shaders/common.glsl:128-170. The same holds for
+  the q4 nibbles and scales (`hd / 2 + hd / 16`) and for q2.
+- **File contents**: the slot file (`save_slot` → `write_states`, src/gpu_model.rs:3198, 3042) is the raw bytes of
+  every attention layer's K and V rows up to the saved position (`kv_bufs`), plus each layer's saved DeltaNet conv
+  and recurrent state, the QSA and PLE state, and the MTP head's saved row when loaded (`slot()`,
+  src/gpu_model.rs:2875).
+- **Header**: a `STRATAPC` header, version 1, and a fingerprint of the model shape plus each KV buffer's bytes per
+  row (`prompt_cache_fingerprint`, src/gpu_model.rs:3013). The backend is not part of the fingerprint.
+
+Caveats:
+- The fingerprint does not name the KV mode, only row sizes, and q4 and turbo4 rows are the same size
+  (`kv_mode_words`: modes 2, 4 and 6 share `n * 9 / 32`). A q4 file would load into a turbo4 cache as garbage
+  instead of being refused.
+- The format changed without a version bump: Ed's Linux build (`5f90abb`) writes no per-part `ple_prev` pair,
+  upstream `ca1ec6f` does, and both say version 1. Files from different commits can be misread rather than
+  refused.
+
+HIP runs k8v4 with `STRATA_KV_HOST=all`:
+- The KV goes to pinned, device-mapped host memory (src/hip/mod.rs:1210; src/gpu_model.rs:5763).
+- The CPU attention path only takes uniform modes 0–2 (src/cuda/mod.rs:1864), so mixed k8v4, like turbo3, runs
+  the GPU attention kernels on the host-mapped cache.
+
+### Linux: host KV on HIP, and Vulkan with `host_buf`
+
+Same server settings as the three-column table (131k × 4, `STRATA_KV_HOST=all`, greedy, 128 tokens).
+
+| Linux RX 9070 XT | Experts on GPU | Prefill 2.3k / 9.3k | Decode after 2.3k / 9.3k |
+|---|---:|---:|---:|
+| HIP, turbo3 (live script, own build) | 7773 | 1235–1564 / 1689 tok/s | 90.6 / 92.9 tok/s |
+| HIP, k8v4 (live script + `--k q8 --v q4`, own build) | 7720 | 1616 / 2026 tok/s | 89.2 / 90.1 tok/s |
+| Vulkan, k8v4 (own build, no `host_buf`) | 5000 | 784 / 1135 tok/s | 74.3 / 84.7 tok/s |
+| Vulkan, k8v4 (this branch with `host_buf`) | 7898 | 1486 / 1997 tok/s | 87.9 / 82.3 tok/s |
+
+HIP with k8v4 in host RAM costs 53 experts and no measurable speed against turbo3. Vulkan's deficit was the
+missing `host_buf`: each `--parallel` slot's saved state sat in VRAM. The last row also runs newer upstream code
+than the box's build, so not all of its gain is `host_buf`.
+
+### Slot handoff, Linux HIP → Mac MoltenVK
+
+Both machines ran this branch with k8v4, 131k × 4, `--mtp 0`.
+- **Linux side**: one greedy request on HIP with host KV (9323-token prompt, 100 tokens), then `POST
+  /slots/3?action=save`: 9318 tokens, 223.7 MB, written in 130 ms.
+- **Transfer**: the file went to the Mac over the Wi-Fi link in 173 s (1.3 MB/s), sha256 unchanged.
+- **Mac side**: a fresh server ran `POST /slots/0?action=restore`, then the same request.
+
+| | Prompt work | Decode | Text matches Linux for |
+|---|---|---:|---|
+| Linux HIP | 9323 tokens prefilled in 4.8 s | 88.6 tok/s | — |
+| Mac, fresh prefill | 9323 tokens in 27.2 s | 25.5 tok/s | 76 characters |
+| Mac, restored from the Linux slot | 9318 restored in 69 ms, then 5 prefilled in 0.14 s | 25.5 tok/s | 82 characters |
+
+- **It works across backends**: no header or fingerprint refusal, and the DeltaNet conv and recurrent states come
+  across. The restored continuation is coherent and starts like the Linux one; a broken recurrent state would not
+  be.
+- **It removes the Mac's prefill** for the handed-off part: 27 s becomes 0.2 s.
+- **Divergence**: the first divergence is a near-tie in word choice ("(chat, serve, bench" on Linux, "(chat,
+  generate, serve, bench" on the Mac). The restored state is Linux's prefill, but every token after it runs the
+  Mac's kernels, so the Mac's continuation is coherent and close but not Linux's token for token. That matches
+  "exact KV handoff, not bit-identical continuation".
