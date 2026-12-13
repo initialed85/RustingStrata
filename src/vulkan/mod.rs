@@ -212,6 +212,9 @@ struct Inner {
     arena: Mutex<Option<(Arc<Mem>, vk::Buffer, usize)>>,
     /// No shaderFloat64 (Apple GPUs via MoltenVK): the SPV_NOF64 kernels run instead.
     no_f64: bool,
+    /// Apple GPU (MoltenVK): the decode kernel variants tuned for it (`apple_kernels`). STRATA_VK_APPLE=0 forces the
+    /// original kernels, =1 the Apple ones on any device.
+    apple: bool,
     /// The driver can require a 32-lane subgroup; MoltenVK cannot, but Apple GPUs always run 32 in compute.
     sg_req: bool,
     /// Use double-precision quantizer reciprocals (`RCP_D`, spec constant 13) on AMD devices even in wave32.
@@ -625,8 +628,13 @@ impl Vk {
         let cr = cond.then(|| ash::ext::conditional_rendering::Device::new(&instance, &dev));
         let ts_period = limits.timestamp_period;
         let rcp_d = dev_props.vendor_id == 0x1002;
+        let apple = match std::env::var("STRATA_VK_APPLE").ok().as_deref() {
+            Some("0") => false,
+            Some("1") => true,
+            _ => dev_props.vendor_id == 0x106b,
+        };
         let gqa1 = rcp_d && drv.driver_id != vk::DriverId::MESA_RADV && std::env::var_os("STRATA_ATT_GQA_MIN").is_none();
-        let inner = Inner { _entry: entry, instance, pd, dev, queue, tq, qfs: [qf, tf.unwrap_or(qf)], csem, tsem, mem, budget, freed: Default::default(), margin: Default::default(), igpu, gfx11, wave64, arena_on, arena: Mutex::new(None), no_f64, sg_req, rcp_d, gqa1, coop, dp_tile, coop_i8, dp4, amd_coherent, amd_plain, cr, llama: crate::cuda::llama_numerics() as u32, kv_k_mode, kv_v_mode, smem_limit, ts_period, stats, layout, st: Mutex::new(st) };
+        let inner = Inner { _entry: entry, instance, pd, dev, queue, tq, qfs: [qf, tf.unwrap_or(qf)], csem, tsem, mem, budget, freed: Default::default(), margin: Default::default(), igpu, gfx11, wave64, arena_on, arena: Mutex::new(None), no_f64, apple, sg_req, rcp_d, gqa1, coop, dp_tile, coop_i8, dp4, amd_coherent, amd_plain, cr, llama: crate::cuda::llama_numerics() as u32, kv_k_mode, kv_v_mode, smem_limit, ts_period, stats, layout, st: Mutex::new(st) };
         let staging = inner.buffer(STAGING, HOST)?;
         let map = unsafe { inner.dev.map_memory(staging.1, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) };
         let mut st = inner.st();
@@ -1277,6 +1285,16 @@ impl Vk {
     }
 }
 
+impl Vk {
+    /// Rows a subgroup in gemv_q (its specialization constant 6). Apple GPUs gain from several rows sharing the x
+    /// loads; the result is bit-identical for any value. STRATA_VK_GEMV_ROWS overrides (1 = the original kernel).
+    fn gemv_rows_sg(&self, rows: usize) -> u32 {
+        if let Some(r) = std::env::var("STRATA_VK_GEMV_ROWS").ok().and_then(|v| v.parse::<u32>().ok()).filter(|r| (1..=8).contains(r)) { return r }
+        if !self.0.apple { return 1 }
+        if rows >= 2048 { 4 } else if rows >= 512 { 2 } else { 1 }
+    }
+}
+
 /// GEMV column count: a multiple of 32 and of the type's block (a partial last super-block is read by the lanes
 /// inside it). llama numerics take one x scale per 256 values, so they need whole super-blocks.
 fn gemv_cols(llama: u32, ty: GgmlType, cols: usize) -> anyhow::Result<u32> {
@@ -1612,7 +1630,9 @@ impl Backend for Vk {
             self.quant_xq(x, x_stride, w.cols, nt, self.1.addr())?;
             self.1.addr()
         };
-        self.run("gemv_q", &spec, [w.rows.div_ceil(8), 1, 1], &[&w.ptr, &xq, &y, &0u64, &0u64, &0u64, &(y_stride as u32), &(w.rows as u32), &0u32, &nc, &w.scale, &1.0f32])
+        let r = self.gemv_rows_sg(w.rows);
+        let spec = [&spec[..], &[r]].concat();
+        self.run("gemv_q", &spec, [w.rows.div_ceil(8 * r as usize), 1, 1], &[&w.ptr, &xq, &y, &0u64, &0u64, &0u64, &(y_stride as u32), &(w.rows as u32), &0u32, &nc, &w.scale, &1.0f32])
     }
     fn gemvq2(&self, a: &GpuTensor, b: &GpuTensor, x: u64, x_stride: usize, xq: u64, ya: u64, yb: u64, nt: usize) -> anyhow::Result<()> {
         if a.ty != b.ty || a.cols != b.cols || a.ty.float_x() {
@@ -1626,7 +1646,9 @@ impl Backend for Vk {
             self.quant_xq(x, x_stride, a.cols, nt, self.1.addr())?;
             self.1.addr()
         };
-        self.run("gemv_q", &spec, [(a.rows + b.rows).div_ceil(8), 1, 1],
+        let r = self.gemv_rows_sg(a.rows + b.rows);
+        let spec = [&spec[..], &[r]].concat();
+        self.run("gemv_q", &spec, [(a.rows + b.rows).div_ceil(8 * r as usize), 1, 1],
             &[&a.ptr, &xq, &ya, &b.ptr, &yb, &0u64, &(a.rows as u32), &(a.rows as u32), &(b.rows as u32), &nc, &a.scale, &b.scale])
     }
     fn supports_gemv_rows(&self) -> bool { true }
@@ -1642,7 +1664,9 @@ impl Backend for Vk {
             self.quant_xq(x, x_stride, w.cols, nt, self.1.addr())?;
             self.1.addr()
         };
-        self.run("gemv_q", &spec, [n_rows.div_ceil(8), 1, 1], &[&w.ptr, &xq, &y, &0u64, &0u64, &ids, &(n_rows as u32), &(n_rows as u32), &0u32, &nc, &w.scale, &1.0f32])
+        let r = self.gemv_rows_sg(n_rows);
+        let spec = [&spec[..], &[r]].concat();
+        self.run("gemv_q", &spec, [n_rows.div_ceil(8 * r as usize), 1, 1], &[&w.ptr, &xq, &y, &0u64, &0u64, &ids, &(n_rows as u32), &(n_rows as u32), &0u32, &nc, &w.scale, &1.0f32])
     }
     fn moe_gemv(&self, ty: GgmlType, rows: usize, cols: usize, w: u64, stride: usize, ids: u64, k: usize, x: u64, x_stride: usize, xg: usize, y: u64, pair: Option<(i64, i64)>, xq: u64) -> anyhow::Result<()> {
         self.moe_gemv_nm(ty, rows, cols, w, stride, ids, k, x, x_stride, xg, y, pair, xq, k / xg.max(1))
