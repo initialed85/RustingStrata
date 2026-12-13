@@ -3112,7 +3112,21 @@ impl<'a> GpuModel<'a> {
             self.prompt_cache_path = Some(path.to_path_buf());
             return Ok(());
         }
-        let loaded = self.read_states(path)?;
+        let loaded = match self.read_states(path) {
+            Ok(l) => l,
+            // A file of this model and KV layout that another build wrote: every upgrade would otherwise turn warm
+            // start off until someone moved the file. It is set aside (not overwritten) and the cache starts empty.
+            // Any other refusal (another model, a corrupt or foreign file) leaves the file alone and unbound.
+            Err(e) => {
+                let Some(old) = self.other_build(path) else { return Err(e) };
+                let mut aside = path.as_os_str().to_os_string();
+                aside.push(format!(".build-{}", old.replace(|c: char| !c.is_ascii_alphanumeric() && c != '.' && c != '-', "_")));
+                std::fs::rename(path, &aside)?;
+                crate::say!("warm start: {} was written by build {old}, moved to {} and starting empty", path.display(), std::path::Path::new(&aside).display());
+                self.prompt_cache_path = Some(path.to_path_buf());
+                return Ok(());
+            }
+        };
         self.prompt_cache_path = Some(path.to_path_buf());
         let mut total_toks = 0usize;
         let mut total_bytes = 0usize;
@@ -3130,6 +3144,14 @@ impl<'a> GpuModel<'a> {
             );
         }
         Ok(())
+    }
+
+    /// The build that wrote the state file at `path` when everything but the build matches this model (a prompt cache
+    /// left by the previous binary), else None.
+    fn other_build(&self, path: &std::path::Path) -> Option<String> {
+        let f = state_file::read_header(&mut std::fs::File::open(path).ok()?).ok()?;
+        let here = self.state_header();
+        (f.build != here.build && here.plan(&f, true).is_ok()).then_some(f.build)
     }
 
     /// The states in a file of `write_states`; refused when this model's layout (or `--kv`) differs.
@@ -5558,6 +5580,14 @@ mod tests {
             let e = format!("{:#}", gm.import_state(&bad, 9).unwrap_err());
             assert!(e.contains(want), "{e}");
         }
+        // A prompt cache left by another build of the same model is set aside and the cache starts empty, bound to
+        // the path; a file of another model would be left alone (prefill.rs tests).
+        let pc = dir.join("prompt-cache");
+        std::fs::write(&pc, with(&|h| h.build = "0.0.0+old".into())).unwrap();
+        gm.load_prompt_cache(&pc).unwrap();
+        assert_eq!(gm.prompt_cache_path.as_deref(), Some(pc.as_path()));
+        assert!(!pc.exists() && dir.join("prompt-cache.build-0.0.0_old").exists());
+        gm.prompt_cache_path = None;
         // A cache too small for the state refuses it rather than evicting everything.
         gm.cache_ram = 1;
         assert!(format!("{:#}", gm.import_state(&data, 9).unwrap_err()).contains("--cache-ram"));
