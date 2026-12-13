@@ -1,0 +1,60 @@
+#version 460
+// Spike (macOS / MoltenVK, docs/metal-backend-feasibility.md): Q4_K GEMV with ggml-metal's work mapping
+// (kernel_mul_mv_q4_K_f32: 2 rows a subgroup, 8 lanes a super-block quarter, 4 super-blocks in flight, float x),
+// to test whether the MoltenVK gap is the mapping rather than the int8 activations. Push constants as gemv_q.
+// 2 subgroups (4 rows) per workgroup; y[row] = W[row] . x, nt = 1, x f32.
+layout(local_size_x = 64) in;
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_control_flow_attributes : require
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) buffer U16 { uint16_t v[]; };
+layout(push_constant) uniform P { U16 w; F32 x; F32 y; uint64_t w2; uint64_t y2; uint64_t ids; uint ys; uint rows; uint rows2; uint cols; float sc1; float sc2; } p;
+
+void main() {
+    const uint lane = gl_SubgroupInvocationID, sg = gl_SubgroupID;
+    const uint ix = lane / 8, it = lane % 8, iq = it / 4, ir = it % 4;
+    const uint nb = p.cols / 256, rs = nb * 72;  // row stride in u16
+    const uint first_row = (gl_WorkGroupID.x * 2 + sg) * 2;
+    if (first_row >= p.rows) return;
+    float yl[16], yh[16], sumf[2] = {0.0, 0.0};
+    uint yo = ix * 256 + 64 * iq + 8 * ir;
+    for (uint ib = ix; ib < nb; ib += 4) {
+        vec4 sumy = vec4(0.0);
+        [[unroll]] for (uint i = 0; i < 8; i++) {
+            yl[i] = p.x.v[yo + i];       sumy[0] += yl[i];
+            yl[i + 8] = p.x.v[yo + i + 32];  sumy[1] += yl[i + 8];
+            yh[i] = p.x.v[yo + i + 128]; sumy[2] += yh[i];
+            yh[i + 8] = p.x.v[yo + i + 160]; sumy[3] += yh[i + 8];
+        }
+        uint blk = first_row * rs + ib * 72;
+        [[unroll]] for (uint row = 0; row < 2; row++) {
+            uint b = blk + row * rs, sc = b + 2 + iq, q1 = b + 8 + 16 * iq + 4 * ir, q2 = q1 + 32;
+            uint s0 = uint(p.w.v[sc]), s2 = uint(p.w.v[sc + 2]), s4 = uint(p.w.v[sc + 4]);
+            uint c0 = s0 & 0x3f3fu, c1 = s2 & 0x3f3fu, c2 = (s4 & 0x0f0fu) | ((s0 & 0xc0c0u) >> 2), c3 = ((s4 >> 4) & 0x0f0fu) | ((s2 & 0xc0c0u) >> 2);
+            vec4 acc1 = vec4(0.0), acc2 = vec4(0.0);
+            [[unroll]] for (uint i = 0; i < 4; i++) {
+                uint a = uint(p.w.v[q1 + i]), c = uint(p.w.v[q2 + i]);
+                acc1[0] += yl[2 * i + 0] * float(a & 0x000Fu);
+                acc1[1] += yl[2 * i + 1] * float(a & 0x0F00u);
+                acc1[2] += yl[2 * i + 8] * float(a & 0x00F0u);
+                acc1[3] += yl[2 * i + 9] * float(a & 0xF000u);
+                acc2[0] += yh[2 * i + 0] * float(c & 0x000Fu);
+                acc2[1] += yh[2 * i + 1] * float(c & 0x0F00u);
+                acc2[2] += yh[2 * i + 8] * float(c & 0x00F0u);
+                acc2[3] += yh[2 * i + 9] * float(c & 0xF000u);
+            }
+            vec2 dm = unpackHalf2x16(uint(p.w.v[b]) | (uint(p.w.v[b + 1]) << 16));
+            sumf[row] += dm.x * ((acc1[0] + acc1[1] / 256.0) * float(c0 & 255u) + (acc1[2] + acc1[3] / 256.0) * float(c0 >> 8) / 16.0 +
+                                 (acc2[0] + acc2[1] / 256.0) * float(c2 & 255u) + (acc2[2] + acc2[3] / 256.0) * float(c2 >> 8) / 16.0) -
+                         dm.y * (sumy[0] * float(c1 & 255u) + sumy[1] * float(c1 >> 8) + sumy[2] * float(c3 & 255u) + sumy[3] * float(c3 >> 8));
+        }
+        yo += 4 * 256;
+    }
+    [[unroll]] for (uint row = 0; row < 2; row++) {
+        float s = subgroupAdd(sumf[row]);
+        if (lane == 0 && first_row + row < p.rows) p.y.v[first_row + row] = s * p.sc1;
+    }
+}
