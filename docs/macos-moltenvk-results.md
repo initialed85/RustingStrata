@@ -277,3 +277,95 @@ Both machines ran this branch with k8v4, 131k × 4, `--mtp 0`.
   generate, serve, bench" on the Mac). The restored state is Linux's prefill, but every token after it runs the
   Mac's kernels, so the Mac's continuation is coherent and close but not Linux's token for token. That matches
   "exact KV handoff, not bit-identical continuation".
+
+## Phase 4 (same day): the Linux box on this branch, the f16 GEMM, and MTP on copy-heavy output
+
+### The Linux box now runs this branch with k8v4
+
+- **Ed's patches**: the box's old build (`5f90abb`) was upstream from 159 commits earlier plus four cache commits
+  of Ed's own, none of them upstream:
+  - diagnostics naming the parked states a request passed over;
+  - taking the first rows of a parked state that a shorter prompt repeats;
+  - refusing to clip a state that carries recurrent state;
+  - an import fix.
+
+  They are cherry-picked onto this branch (`08ac830`, `b705e66`, `d589d4d`, `ea14bef`). Two needed hand
+  resolution: `parts_fit` keeps upstream's `slot_lens()` (so a state fits before the slot's buffers exist) with
+  Ed's per-row KV check, and `unpark_clipped` keeps Ed's bounds check plus upstream's stash handling.
+- **Tests**:
+  - Linux: 348 of 350 lib tests pass. The other two passed once the GPU was free; they had failed only because
+    the live server held the VRAM.
+  - Mac: 337 of 342 pass. The 5 failures are macOS environment issues (the `/private` tmp symlink, sandbox and git
+    mounts, one CPU projection test).
+- **Build and binaries**: built in place in `~/src/RustingStrata` (branch `macos-moltenvk-spike`; Ed's
+  `clip-parked-prefix` branch and its stash are untouched). The old binary is kept as
+  `~/.local/share/rusting_strata/bin/rustingstrata.5f90abb`.
+- **Script**: `run-rustingstrata.sh` changes `--kv turbo3` to `--k q8 --v q4`, with a dated note in its header
+  (backup: `run-rustingstrata.sh.bak-20261213`, byte-identical to the old one). `STRATA_KV_HOST=all`, 131k × 4 and
+  everything else are unchanged.
+- **Warm-start cache**: the turbo3 file (`~/.cache/rustingstrata/prompt-cache`, 1.1 GB) was moved aside to
+  `prompt-cache.turbo3-5f90abb`. The new server builds a fresh one.
+- **After the restart**: 7680 of 10240 experts on the GPU. The first requests decode slowly while the expert cache
+  warms (72, then 83, then 90 tok/s after 2.3k tokens). The third run gave prefill 1473 / 1846 tok/s and decode
+  90.0 / 78.1 tok/s (2.3k / 9.3k), with coherent output.
+
+Rollback, two commands:
+
+```sh
+cd ~/Projects/Home/rustingstrata && cp -p run-rustingstrata.sh.bak-20261213 run-rustingstrata.sh && mv ~/.cache/rustingstrata/prompt-cache ~/.cache/rustingstrata/prompt-cache.k8v4 && mv ~/.cache/rustingstrata/prompt-cache.turbo3-5f90abb ~/.cache/rustingstrata/prompt-cache
+# then Ctrl-C the server in tmux pane 0:0.2 and start the old binary there:
+STRATA_BIN=~/.local/share/rusting_strata/bin/rustingstrata.5f90abb ./run-rustingstrata.sh
+```
+
+### f16 prefill GEMM on Apple: capped by MoltenVK
+
+A throwaway profiler (submit and wait after every dispatch, graphs off) split one 2048-token prefill chunk as
+follows:
+
+| Kernel | Share of time | Calls |
+|---|---:|---:|
+| `gemm_f_dp` (the float GEMM) | 61% | 602 |
+| `norm_gate` (with the batched DeltaNet work queued before it) | 17% | 42 |
+| `attn_prefill_tile` | 10% | 10 |
+| everything else | ~12% | |
+
+Without cooperative matrices, `gemm_f_dp` has each invocation unpack f16 pairs from shared memory and FMA them in
+f32. That is 12 shared-memory reads and 12 unpacks for every 64 FMAs.
+- **Tried**: skipping subgroups whose 32 positions lie past a part-full expert tile (as the cooperative path
+  already does). Output was byte-identical and the speed unchanged (434 / 418 vs 437 / 427 tok/s at 2k / 8k), so
+  the wasted FMAs were not the cost, and the change was not kept.
+- **f16 maths**: f16 FMAs run at the f32 rate on the M2, so f16 arithmetic would mainly save the unpacks.
+- **What would help**: Apple's matrix hardware path (`simdgroup_matrix`, 8×8 tiles per simdgroup), which MoltenVK
+  does not expose through SPIR-V: no `VK_KHR_cooperative_matrix`. A real prefill gain needs a native Metal kernel
+  or MoltenVK support for cooperative matrices, not more tuning of this one.
+
+### MTP on copy-heavy output
+
+`generate`, k8v4, 1 slot, greedy, 400 tokens. The prompts give a 112-line Rust file to:
+- rewrite with one rename;
+- produce a unified diff that adds doc comments;
+- echo back as a `write_file` tool call in JSON.
+
+The diff and JSON prompts end with the start of the expected answer, because `generate` otherwise stopped at
+once.
+
+| Prompt | `--mtp 0` | `--mtp 1` | `--mtp 2` | `--mtp 3` | `--mtp 4` |
+|---|---:|---:|---:|---:|---:|
+| Rewrite with one change | 26.2 tok/s | 31.2 (99% accepted) | **31.3** (81%) | 26.4 (62%) | 21.2 (48%) |
+| Unified diff | 26.1 | **30.9** (98%) | 30.5 (78%) | 24.8 (56%) | 19.9 (43%) |
+| Tool-call JSON echoing the file | 25.7 | 31.0 (99.5%) | **31.8** (85%) | 27.2 (65%) | 21.7 (50%) |
+
+Greedy output is identical at every depth.
+- Even when the first draft is accepted 99% of the time, the head's second draft is accepted only 70–85% of the
+  time and the third about 50%. The head runs once per drafted token and errors compound, so `--mtp 2` only ties
+  `--mtp 1`, even on copy-heavy text.
+- With the prose results above (`--mtp 2` −13% against `--mtp 1`), `--mtp 2` is not harmful on agentic, copy-heavy
+  output, but it is no better, and it is worse on prose.
+- **Recommendation for the Mac**: `--mtp 1`.
+
+**Adaptive depth.** Strata already adapts (`STRATA_MTP_ADAPT`, on by default; `adaptive_draft_len`,
+src/gpu_model.rs:619). But it only backs off: with the model fully on the GPU it drops to depth 1 once acceptance
+has collapsed (at most 2 hits in the last 12 steps and none in the last 6), and it never drafts deeper than
+`--mtp`. A graded rule (depth N when the last 12 steps all hit, 2 when most did, else 1) is about ten lines in that
+function plus a test. The numbers above say it would gain little with this head on this GPU, because depth 2 does
+not beat depth 1 even at full acceptance.
