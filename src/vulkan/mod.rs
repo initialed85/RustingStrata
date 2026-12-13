@@ -432,6 +432,12 @@ impl Vk {
         // it the GPU caches the CPU expert mailbox: MoE combines miss the worker's answer and wait until they give up.
         // Mesa reads the option from the environment when the device is created; other drivers ignore it.
         if std::env::var_os("radv_device_coherent_memory").is_none() { unsafe { std::env::set_var("radv_device_coherent_memory", "true") } }
+        // MoltenVK with Metal argument buffers (its default) ends the Metal compute encoder at every
+        // vkCmdPipelineBarrier, ~1500 a decode token here; without them a compute-to-compute memory barrier is a no-op
+        // (its compute encoders are MTLDispatchTypeSerial, which already orders dispatches). M2 Max decode 12 -> 28 tok/s,
+        // identical output. MoltenVK reads it at instance creation; an explicit setting wins.
+        #[cfg(target_os = "macos")]
+        if std::env::var_os("MVK_CONFIG_USE_METAL_ARGUMENT_BUFFERS").is_none() { unsafe { std::env::set_var("MVK_CONFIG_USE_METAL_ARGUMENT_BUFFERS", "0") } }
         let entry = unsafe { ash::Entry::load() }.context("Vulkan init")?;
         let app = vk::ApplicationInfo::default().api_version(vk::API_VERSION_1_3);
         // macOS (MoltenVK) is a portability driver: the loader lists it only with VK_KHR_portability_enumeration.
@@ -752,6 +758,7 @@ impl Inner {
 
     /// Orders everything recorded so far before what follows (`HOST`: also before host reads).
     fn barrier(&self, cb: vk::CommandBuffer, host: bool) {
+        VK_BARRIERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let all = vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER;
         let (dst, dst_access) = if host { (vk::PipelineStageFlags::HOST, vk::AccessFlags::HOST_READ) } else {
             (all, vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_READ | vk::AccessFlags::TRANSFER_WRITE)
@@ -807,6 +814,11 @@ impl Inner {
 
     /// Submit the open command buffer, then `graph`; with `wait`, wait for all submitted work.
     fn submit(&self, st: &mut State, graph: Option<vk::CommandBuffer>, wait: bool) -> anyhow::Result<()> {
+        if wait && std::env::var_os("STRATA_VK_COUNT").is_some() {
+            use std::sync::atomic::Ordering::Relaxed;
+            let (b, d) = (VK_BARRIERS.swap(0, Relaxed), VK_DISPATCHES.swap(0, Relaxed));
+            if b + d > 0 { eprintln!("vk-count: recorded {d} dispatches, {b} barriers since the last wait"); }
+        }
         self.enqueue_cb(st, graph)?;
         let cbs = std::mem::take(&mut st.queued);
         if cbs.is_empty() && !(wait && st.busy) { return Ok(()); }
@@ -985,6 +997,10 @@ impl Vk {
 }
 
 /// A push constant argument: pointers are u64, the rest 32-bit, each at its natural alignment (std430).
+/// Spike: vkCmdPipelineBarrier / vkCmdDispatch calls recorded (STRATA_VK_COUNT=1 prints them at each waited submit).
+pub(crate) static VK_BARRIERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+pub(crate) static VK_DISPATCHES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 trait Arg { fn put(&self, v: &mut Vec<u8>); }
 impl Arg for u64 { fn put(&self, v: &mut Vec<u8>) { v.resize(v.len().next_multiple_of(8), 0); v.extend(self.to_le_bytes()) } }
 impl Arg for f64 { fn put(&self, v: &mut Vec<u8>) { v.resize(v.len().next_multiple_of(8), 0); v.extend(self.to_le_bytes()) } }
@@ -1037,6 +1053,7 @@ impl Vk {
                 if names.is_empty() { d.cmd_reset_query_pool(cb, *qp, 0, 65536); }
                 d.cmd_write_timestamp(cb, vk::PipelineStageFlags::BOTTOM_OF_PIPE, *qp, 2 * names.len() as u32); } } }
             d.cmd_dispatch(cb, groups[0] as u32, groups[1] as u32, groups[2] as u32);
+            VK_DISPATCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         if !st.batch || name == "quant_xq" { self.0.barrier(cb, false); }
         if st.rec.is_none() { if let Some((qp, names, _)) = &mut st.prof { if names.len() < 32767 {
