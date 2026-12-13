@@ -1617,6 +1617,7 @@ impl Backend for Vk {
     fn kv_words_v(&self, n: usize, hd: usize) -> usize {
         crate::cuda::kv_mode_words(self.0.kv_v_mode, n, hd)
     }
+    fn kv_modes(&self) -> (u32, u32) { (self.0.kv_k_mode, self.0.kv_v_mode) }
 
     fn gemm(&self, ty: GgmlType, rows: usize, cols: usize, tiles: u64, n_tiles: usize, x: u64, x_stride: usize, n_x: usize, xrow: u64, y: u64, y_stride: usize, act: i32) -> anyhow::Result<()> {
         self.gemm_raw(ty, rows, cols, tiles, n_tiles, 0, 0, x, x_stride, n_x, xrow, y, y_stride, act, 1.0f32)

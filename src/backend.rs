@@ -347,6 +347,8 @@ pub trait Backend: Send {
     fn kv_words(&self, n: usize, hd: usize) -> usize;
     fn kv_words_v(&self, n: usize, hd: usize) -> usize { self.kv_words(n, hd) }
     fn kv_row_words(&self, n: usize, hd: usize) -> usize { self.kv_words(n, hd) + self.kv_words_v(n, hd) }
+    /// The K and V cache modes (`cuda::kv_k_mode`) this device opened with, which state files record.
+    fn kv_modes(&self) -> (u32, u32) { (crate::cuda::kv_k_mode(), crate::cuda::kv_v_mode()) }
     /// GEMM over a tile list: for each tile, positions m0 .. m0 + cnt get y[m, 0..rows] = W_tile x[xrow[m]] (x row m
     /// when `xrow` is 0). `tiles` is a device array of [w, m0 | cnt << 32]. `act`: 0 stores, 1 computes
     /// y = silu(y) * result (SwiGLU with the gate already in y), 2 adds to y; `| SAME_X` as below. `n_x`: rows of x

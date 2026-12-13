@@ -79,6 +79,7 @@ fn win_min(a: usize, b: usize) -> usize { if a == 0 || b == 0 { a.max(b) } else 
 mod arena;
 mod host_share;
 mod prefill;
+pub mod state_file;
 pub mod pf_prof;
 
 use host_share::{HOST_BLOCKS, HostShare};
@@ -3009,25 +3010,43 @@ impl<'a> GpuModel<'a> {
         Ok(())
     }
 
-    fn prompt_cache_fingerprint(&self) -> u64 {
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        self.m.cfg.n_layer.hash(&mut h);
-        self.m.cfg.n_embd.hash(&mut h);
-        self.m.cfg.n_vocab.hash(&mut h);
-        self.m.cfg.n_head.hash(&mut h);
-        self.m.cfg.n_head_kv.hash(&mut h);
-        self.m.cfg.head_dim.hash(&mut h);
-        self.m.cfg.ssm_d_inner.hash(&mut h);
-        self.m.cfg.ssm_d_state.hash(&mut h);
-        if let Some(q) = &self.qsa { q.ring[0].len().hash(&mut h); }
-        let mut p = Some(self);
-        while let Some(q) = p {
-            q.layers.len().hash(&mut h);
-            q.kv_bufs().len().hash(&mut h);
-            for (b, r) in q.kv_bufs() { (b.len() / r).hash(&mut h); }
-            p = q.next.as_deref();
+    /// The roles of `slot`'s buffers (`state_file::PartLayout`), in its order.
+    fn slot_roles(&self) -> Vec<String> {
+        let mut v: Vec<String> = self.layers.iter().enumerate().filter(|(_, l)| matches!(l.mixer, Mixer::Delta { .. }))
+            .flat_map(|(i, _)| [format!("delta.conv.{i}"), format!("delta.rec.{i}")]).collect();
+        v.extend(self.mtp.as_ref().map(|_| "mtp.x".to_string()));
+        v.extend(self.ple_ring.as_ref().map(|_| "ple".to_string()));
+        v.extend(self.qsa.as_ref().map(|_| "qsa".to_string()));
+        v
+    }
+
+    /// The roles of `kv_bufs`' buffers, in its order.
+    fn kv_roles(&self) -> Vec<String> {
+        let attn = |pre: String, l: &Layer| match &l.mixer {
+            Mixer::Attn { qsa, .. } => [format!("{pre}k"), format!("{pre}v")].into_iter().chain(qsa.as_ref().map(|_| format!("{pre}qsa"))).collect(),
+            _ => vec![],
+        };
+        self.layers.iter().enumerate().flat_map(|(i, l)| attn(format!("attn.{i}."), l))
+            .chain(self.mtp.as_ref().map_or(vec![], |h| attn("mtp.".into(), &h.layer)))
+            .chain(self.dflash.iter().flat_map(|df| (0..df.layers.len()).flat_map(|j| [format!("dflash.{j}.k"), format!("dflash.{j}.v")])))
+            .collect()
+    }
+
+    /// The header of the state files this model writes and reads (`state_file`).
+    fn state_header(&self) -> state_file::Header {
+        let (k, v) = self.gpu.kv_modes();
+        state_file::Header {
+            format: state_file::FORMAT,
+            build: state_file::build_id(),
+            kv_k: state_file::kv_mode_name(k).into(),
+            kv_v: state_file::kv_mode_name(v).into(),
+            weights: state_file::weights_fingerprint(self.m.w.g),
+            parts: self.parts().map(|q| {
+                let slot = q.slot_roles().into_iter().zip(q.slot_lens()).collect();
+                let kv = q.kv_roles().into_iter().zip(q.kv_bufs().iter().map(|(b, r)| b.len() / r)).collect();
+                state_file::PartLayout { slot, kv }
+            }).collect(),
         }
-        h.finish()
     }
 
     /// Save up to 4 most recent `Parked` states to `self.prompt_cache_path` atomically.
@@ -3048,9 +3067,7 @@ impl<'a> GpuModel<'a> {
         let tmp = std::path::PathBuf::from(tmp);
         let f = std::fs::File::create(&tmp)?;
         let mut w = std::io::BufWriter::with_capacity(8 << 20, f);
-        w.write_all(b"STRATAPC")?;
-        w.write_all(&1u32.to_le_bytes())?;
-        w.write_all(&self.prompt_cache_fingerprint().to_le_bytes())?;
+        state_file::write_header(&mut w, &self.state_header())?;
         w.write_all(&(entries.len() as u32).to_le_bytes())?;
         for pk in entries {
             w.write_all(&pk.owner.to_le_bytes())?;
@@ -3117,38 +3134,46 @@ impl<'a> GpuModel<'a> {
 
     /// The states in a file of `write_states`; refused when this model's layout (or `--kv`) differs.
     fn read_states(&self, path: &std::path::Path) -> anyhow::Result<Vec<Parked>> {
-        self.read_states_from(path).map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))
+        let r = std::fs::File::open(path).map_err(Into::into).and_then(|f| {
+            let len = f.metadata()?.len() as usize;
+            self.read_states_from(std::io::BufReader::with_capacity(8 << 20, f), len)
+        });
+        r.map_err(|e| anyhow::anyhow!("{}: {e:#}", path.display()))
     }
 
-    fn read_states_from(&self, path: &std::path::Path) -> anyhow::Result<Vec<Parked>> {
-        use std::io::Read;
-        let f = std::fs::File::open(path)?;
-        let file_len = f.metadata()?.len() as usize;
-        let mut r = std::io::BufReader::with_capacity(8 << 20, f);
-        let mut magic = [0u8; 8];
-        r.read_exact(&mut magic)?;
-        ensure!(&magic == b"STRATAPC", "not a prompt cache file");
+    /// `read_states` from a reader of `file_len` bytes. The header (`state_file::Header::plan`) decides whether the
+    /// states fit this model, and how a draft head's buffers map; each buffer's length is checked against it.
+    fn read_states_from(&self, mut r: impl std::io::Read, file_len: usize) -> anyhow::Result<Vec<Parked>> {
+        let file = state_file::read_header(&mut r)?;
+        let here = self.state_header();
+        let any_build = std::env::var("STRATA_STATE_ANY_BUILD").is_ok_and(|v| v == "1");
+        let plan = here.plan(&file, any_build)?;
+        for n in &plan.notes { crate::detail!("state file: {n}"); }
+        if !plan.notes.is_empty() { crate::say!("state file: {} draft-head buffer(s) zeroed or dropped (STRATA_VERBOSE=1 lists them)", plan.notes.len()); }
         let mut u4 = [0u8; 4];
         let mut u8b = [0u8; 8];
-        r.read_exact(&mut u4)?;
-        let ver = u32::from_le_bytes(u4);
-        ensure!(ver == 1, "unsupported prompt cache version {ver}");
-        r.read_exact(&mut u8b)?;
-        let fp = u64::from_le_bytes(u8b);
-        let expected_fp = self.prompt_cache_fingerprint();
-        ensure!(fp == expected_fp, "prompt cache fingerprint mismatch (model or --kv changed)");
+        let mut buf = |r: &mut dyn std::io::Read, want: usize, what: &str| -> anyhow::Result<Vec<u8>> {
+            r.read_exact(&mut u8b)?;
+            let len = u64::from_le_bytes(u8b) as usize;
+            ensure!(len <= file_len, "truncated or corrupt");
+            ensure!(len == want, "buffer {what}: {len} bytes, the header says {want}");
+            let mut b = vec![0u8; len];
+            r.read_exact(&mut b)?;
+            Ok(b)
+        };
         r.read_exact(&mut u4)?;
         let n_entries = u32::from_le_bytes(u4) as usize;
-        let n_parts_expected = self.parts().count();
         let mut loaded = Vec::new();
         for _ in 0..n_entries {
-            r.read_exact(&mut u8b)?;
-            let owner = u64::from_le_bytes(u8b);
+            let mut b8 = [0u8; 8];
+            r.read_exact(&mut b8)?;
+            let owner = u64::from_le_bytes(b8);
             r.read_exact(&mut u4)?;
             let n_ids = u32::from_le_bytes(u4) as usize;
             if n_ids == 0 || n_ids > self.ctx {
                 bail!("cached sequence length {n_ids} is not in 1..={} (--ctx)", self.ctx);
             }
+            ensure!(n_ids * 4 <= file_len, "truncated or corrupt");
             let mut ids = Vec::with_capacity(n_ids);
             for _ in 0..n_ids {
                 r.read_exact(&mut u4)?;
@@ -3156,35 +3181,29 @@ impl<'a> GpuModel<'a> {
             }
             r.read_exact(&mut u4)?;
             let n_parts = u32::from_le_bytes(u4) as usize;
-            ensure!(n_parts == n_parts_expected, "prompt cache part count {n_parts} != {n_parts_expected}");
+            ensure!(n_parts == file.parts.len(), "an entry has {n_parts} parts, the header {}", file.parts.len());
             let mut parts = Vec::with_capacity(n_parts);
-            for _ in 0..n_parts {
-                r.read_exact(&mut u8b)?;
-                let p0 = i64::from_le_bytes(u8b);
-                r.read_exact(&mut u8b)?;
-                let p1 = i64::from_le_bytes(u8b);
+            for (pi, fl) in file.parts.iter().enumerate() {
+                r.read_exact(&mut b8)?;
+                let p0 = i64::from_le_bytes(b8);
+                r.read_exact(&mut b8)?;
+                let p1 = i64::from_le_bytes(b8);
                 r.read_exact(&mut u4)?;
-                let n_slot = u32::from_le_bytes(u4) as usize;
-                let mut slot = Vec::with_capacity(n_slot);
-                for _ in 0..n_slot {
-                    r.read_exact(&mut u8b)?;
-                    let len = u64::from_le_bytes(u8b) as usize;
-                    ensure!(len <= file_len, "truncated or corrupt");
-                    let mut buf = vec![0u8; len];
-                    r.read_exact(&mut buf)?;
-                    slot.push(buf);
-                }
+                ensure!(u32::from_le_bytes(u4) as usize == fl.slot.len(), "part {pi}: slot buffer count differs from the header");
+                let mut fs = fl.slot.iter().map(|(role, n)| buf(&mut r, *n, role)).collect::<anyhow::Result<Vec<_>>>()?;
                 r.read_exact(&mut u4)?;
-                let n_kv = u32::from_le_bytes(u4) as usize;
-                let mut kv = Vec::with_capacity(n_kv);
-                for _ in 0..n_kv {
-                    r.read_exact(&mut u8b)?;
-                    let len = u64::from_le_bytes(u8b) as usize;
-                    ensure!(len <= file_len, "truncated or corrupt");
-                    let mut buf = vec![0u8; len];
-                    r.read_exact(&mut buf)?;
-                    kv.push(buf);
-                }
+                ensure!(u32::from_le_bytes(u4) as usize == fl.kv.len(), "part {pi}: KV buffer count differs from the header");
+                let mut fk = fl.kv.iter().map(|(role, row)| buf(&mut r, row * n_ids, role)).collect::<anyhow::Result<Vec<_>>>()?;
+                let (ps, pk) = &plan.parts[pi];
+                let hl = &here.parts[pi];
+                let slot = ps.iter().zip(&hl.slot).map(|(s, (_, n))| match s {
+                    state_file::Src::File(i) => std::mem::take(&mut fs[*i]),
+                    state_file::Src::Zero => vec![0u8; *n],
+                }).collect();
+                let kv = pk.iter().zip(&hl.kv).map(|(s, (_, row))| match s {
+                    state_file::Src::File(i) => std::mem::take(&mut fk[*i]),
+                    state_file::Src::Zero => vec![0u8; row * n_ids],
+                }).collect();
                 parts.push(PartCopy { ple_prev: [p0, p1], slot, kv });
             }
             loaded.push(Parked { ids, owner, parts, sys: false });
@@ -3241,6 +3260,79 @@ impl<'a> GpuModel<'a> {
             }
         }
         Ok(n)
+    }
+
+    /// `POST /v1/state/prefill`: prefill `ids` in the current slot as `owner`'s prompt, without generating, and park
+    /// the state after them, so the next prompt of `owner`'s that starts with exactly `ids` starts from it (the
+    /// parked-state reuse of `cache_begin`). `next` is one more token, prefilled past the saved state as a prompt's
+    /// last token always is (`prefill_cached` keeps the state before its last tokens); its row is not part of the
+    /// state. The state is parked as a shared prefix (`Parked::sys`): a prompt that starts from it takes a copy, so it
+    /// serves every conversation that continues it until the cache evicts it. Returns the tokens reused from an
+    /// earlier state and the parked state's bytes.
+    pub fn prefill_park_with(&mut self, ids: &[u32], next: u32, owner: u64, between: &mut dyn FnMut(&mut Self) -> anyhow::Result<()>)
+        -> anyhow::Result<(usize, usize)> {
+        ensure!(!ids.is_empty() && ids.len() < self.ctx, "a prefix of {} tokens does not fit --ctx {}", ids.len(), self.ctx);
+        ensure!(self.cache_ram > 0, "no prompt cache memory to park the state in (--cache-ram 0)");
+        self.owner = owner;
+        let mut t = ids.to_vec();
+        t.push(next);
+        let (_, reused) = self.prefill_cached_with(&t, 0, ids.len(), between)?;
+        ensure!(self.saved_ids == ids && self.saved_owner == owner && self.saved_pos == ids.len(), "the prefilled state was not saved (a windowed slot?)");
+        self.park_shared(owner, ids)?;
+        let bytes = self.parked.iter().find(|p| p.owner == owner && p.ids == ids).map_or(0, Parked::bytes);
+        Ok((reused, bytes))
+    }
+
+    /// Park the saved state (whose tokens are `ids`) as a shared prefix of `owner`'s, if it is not parked already.
+    fn park_shared(&mut self, owner: u64, ids: &[u32]) -> anyhow::Result<()> {
+        if let Some(p) = self.parked.iter_mut().find(|p| p.owner == owner && p.ids == ids) {
+            p.sys = true;
+        } else {
+            let mut pk = self.snapshot_saved(self.cache_ram)?
+                .with_context(|| format!("the state of {} tokens does not fit --cache-ram ({} MB)", ids.len(), self.cache_ram >> 20))?;
+            pk.sys = true;
+            self.insert_parked(pk);
+        }
+        if self.prompt_cache_path.is_some() && let Err(e) = self.save_prompt_cache() {
+            crate::say!("warning: could not save prompt cache: {e:#}");
+        }
+        Ok(())
+    }
+
+    /// The parked states as (id, tokens, bytes, owner, shared): `GET /v1/state`. `owner` limits them to one key's.
+    pub fn list_states(&self, owner: Option<u64>) -> Vec<(String, usize, usize, u64, bool)> {
+        self.parked.iter().filter(|p| owner.is_none_or(|o| p.owner == o))
+            .map(|p| (state_file::state_id(&p.ids), p.ids.len(), p.bytes(), p.owner, p.sys)).collect()
+    }
+
+    /// `GET /v1/state/{id}`: write parked state `id` (`state_file::state_id`) to `path`; `owner` limits the search to
+    /// one key's states. Returns its tokens and the file's size.
+    pub fn export_state(&self, id: &str, owner: Option<u64>, path: &std::path::Path) -> anyhow::Result<(usize, u64)> {
+        let pk = self.parked.iter().find(|p| owner.is_none_or(|o| p.owner == o) && state_file::state_id(&p.ids) == id)
+            .with_context(|| format!("no parked state {id} (it may have been evicted from --cache-ram)"))?;
+        self.write_states(path, &[pk])?;
+        Ok((pk.ids.len(), std::fs::metadata(path)?.len()))
+    }
+
+    /// `POST /v1/state/import`: check a state file's header against this model (`state_file::Header::plan`) and park
+    /// its first state as a shared prefix owned by `owner`, without touching any slot. It obeys `--cache-ram` as any
+    /// parked state does: one larger than all of it is refused, and parking it evicts the least recently parked states
+    /// past it. Returns its id, tokens, bytes and the states evicted.
+    pub fn import_state(&mut self, data: &[u8], owner: u64) -> anyhow::Result<(String, usize, usize, usize)> {
+        let mut pk = self.read_states_from(data, data.len())?.into_iter().next().context("no state in the file")?;
+        ensure!(self.parked_fits(&pk), "the state does not fit this model's buffers");
+        let bytes = pk.bytes();
+        ensure!(bytes <= self.cache_ram, "the state needs {} MB, more than all of --cache-ram ({} MB)", bytes >> 20, self.cache_ram >> 20);
+        (pk.owner, pk.sys) = (owner, true);
+        let (id, n) = (state_file::state_id(&pk.ids), pk.ids.len());
+        let before: Vec<String> = self.parked.iter().map(|p| state_file::state_id(&p.ids)).collect();
+        self.insert_parked(pk);
+        ensure!(self.parked.iter().any(|p| p.owner == owner && state_file::state_id(&p.ids) == id), "the state was evicted as soon as it was parked");
+        let evicted = before.iter().filter(|b| **b != id && !self.parked.iter().any(|p| state_file::state_id(&p.ids) == **b)).count();
+        if self.prompt_cache_path.is_some() && let Err(e) = self.save_prompt_cache() {
+            crate::say!("warning: could not save prompt cache: {e:#}");
+        }
+        Ok((id, n, bytes, evicted))
     }
 
     /// Forget slot `s`'s cached prompt; returns its tokens.
@@ -5393,6 +5485,82 @@ mod tests {
         } else {
             eprintln!("SKIP: no GPU backend");
         }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The KV handoff end to end on one model: `prefill_park_with` parks a prefix, `export_state` writes it, and after
+    /// the cache is emptied `import_state` parks it again, so a prompt that continues the prefix reuses all of it and
+    /// gives the logits a cold prefill of the same prompt gives. A file with a header that does not match is refused.
+    #[test]
+    fn state_handoff_round_trip() {
+        use super::state_file;
+        let dir = std::env::temp_dir().join(format!("strata_state_rt_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("tiny.gguf");
+        crate::testutil::make_qwen3(&path, 0);
+        let g = Gguf::open(&path).unwrap();
+        let m = Model::load(&g).unwrap();
+        let Ok(bk) = crate::backend::open(None, 0) else { eprintln!("SKIP: no GPU backend"); return };
+        let mut gm = GpuModel::load(&m, bk, 64, 0, 0, 0).unwrap();
+        gm.cache_ram = 64 << 20;
+        let ids: Vec<u32> = (1..20).collect();
+        let mut prompt = ids.clone();
+        prompt.extend([5, 6, 7]);
+        // The cold reference, as another key (no state of its is parked).
+        gm.owner = 99;
+        let (cold, reused) = gm.prefill_cached(&prompt, 0, prompt.len() - 1).unwrap();
+        assert_eq!(reused, 0);
+        gm.reset().unwrap();
+        gm.parked.clear();
+
+        let (reused, bytes) = gm.prefill_park_with(&ids, 3, 7, &mut |_| Ok(())).unwrap();
+        assert_eq!(reused, 0);
+        assert!(bytes > 0);
+        let id = state_file::state_id(&ids);
+        assert!(gm.list_states(Some(7)).iter().any(|s| s.0 == id && s.1 == ids.len() && s.4), "parked as a shared prefix");
+        let file = dir.join("state.bin");
+        assert!(gm.export_state(&id, Some(8), &file).is_err(), "another key's state is not exported");
+        let (n, size) = gm.export_state(&id, Some(7), &file).unwrap();
+        assert_eq!(n, ids.len());
+        let data = std::fs::read(&file).unwrap();
+        assert_eq!(data.len() as u64, size);
+
+        // A fresh cache: nothing parked, the slot reset.
+        gm.reset().unwrap();
+        gm.parked.clear();
+        let (id2, n, _, evicted) = gm.import_state(&data, 9).unwrap();
+        assert_eq!((id2.as_str(), n, evicted), (id.as_str(), ids.len(), 0));
+        gm.owner = 9;
+        let (warm, reused) = gm.prefill_cached(&prompt, 0, prompt.len() - 1).unwrap();
+        assert_eq!(reused, ids.len(), "the imported prefix is reused in full");
+        let diff = cold.iter().zip(&warm).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+        assert!(diff < 1e-2, "logits after the imported state differ from a cold prefill by {diff}");
+
+        // The same bytes under a header with other KV types, another build or other weights are refused.
+        let mut r = data.as_slice();
+        let h = state_file::read_header(&mut r).unwrap();
+        let rest = r.to_vec();
+        let with = |f: &dyn Fn(&mut state_file::Header)| {
+            let mut h = h.clone();
+            f(&mut h);
+            let mut b = vec![];
+            state_file::write_header(&mut b, &h).unwrap();
+            b.extend(&rest);
+            b
+        };
+        for (bad, want) in [
+            (with(&|h| h.kv_k = if h.kv_k == "q4" { "turbo4".into() } else { "q4".into() }), "KV cache types differ"),
+            (with(&|h| h.build = "0.0.0+other".into()), "written by build"),
+            (with(&|h| h.weights = "0000000000000000".into()), "model weights differ"),
+            (with(&|h| h.parts[0].kv[0].1 += 1), "bytes per token in the file"),
+        ] {
+            let e = format!("{:#}", gm.import_state(&bad, 9).unwrap_err());
+            assert!(e.contains(want), "{e}");
+        }
+        // A cache too small for the state refuses it rather than evicting everything.
+        gm.cache_ram = 1;
+        assert!(format!("{:#}", gm.import_state(&data, 9).unwrap_err()).contains("--cache-ram"));
         std::fs::remove_dir_all(&dir).ok();
     }
 

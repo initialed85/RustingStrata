@@ -1420,6 +1420,7 @@ impl Backend for Gpu {
 
     fn kv_words(&self, n: usize, hd: usize) -> usize { crate::cuda::kv_mode_words(self.kv_k_mode, n, hd) }
     fn kv_words_v(&self, n: usize, hd: usize) -> usize { crate::cuda::kv_mode_words(self.kv_v_mode, n, hd) }
+    fn kv_modes(&self) -> (u32, u32) { (self.kv_k_mode, self.kv_v_mode) }
 
     // ---- kernels -------------------------------------------------------------------------------------------------
 
