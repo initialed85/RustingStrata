@@ -372,3 +372,46 @@ has collapsed (at most 2 hits in the last 12 steps and none in the last 6), and 
 `--mtp`. A graded rule (depth N when the last 12 steps all hit, 2 when most did, else 1) is about ten lines in that
 function plus a test. The numbers above say it would gain little with this head on this GPU, because depth 2 does
 not beat depth 1 even at full acceptance.
+
+## Apple decode kernels (branch `vk-apple-decode`), step 1: mat-vec
+
+The M2 decode profile (docs/metal-backend-feasibility.md on branch `metal-backend-feasibility`, section 9) put a
+35.5 ms token at 22.5 ms of GPU mat-vec (Q8_0 10.2, MoE experts 7.5, Q6_K output 3.8, F32/BF16 1.0), 11.9 ms of small
+latency-bound kernels and ~1 ms of host. This branch rewrites the hot kernels in the existing GLSL, chosen at run
+time for Apple GPUs (Vulkan vendor 0x106b). `STRATA_VK_APPLE=0` forces the original kernels, `=1` forces the Apple
+ones on any device; other Vulkan devices are unchanged.
+
+What changed so far:
+
+- **`gemv_g`** (new): llama.cpp ggml-metal's GEMV work mapping in GLSL for Q8_0, Q6_K and Q4_K with f32 x. Q8_0 splits
+  each row of 1024+ columns over 4 subgroups and sums them through shared memory, so short, wide matrices
+  (hc `down_inject`, 260 × 8192) fill the GPU; narrow rows (hc `up`, 256 columns) take 8 rows a workgroup instead.
+  `STRATA_VK_GEMV_G=0` keeps `gemv_q`, or `=Q6_K,Q4_K` limits it to those types; `STRATA_VK_G_KS=1|4` forces the
+  Q8_0 split.
+- **`swiglu_q`** also writes its f32 output on Apple GPUs (it only wrote the int8 copy, which `gemv_g` does not read).
+  No numeric change.
+- **`gemv_q` with several rows a subgroup** (`STRATA_VK_GEMV_ROWS=2|4|8`): bit-identical to one row (same per-lane
+  values and summing order, hashes match), but 11% slower in a real decode on the M2, so it stays opt-in.
+- **Profiling hooks**: `STRATA_VK_COUNT=1` prints dispatches per kernel label at each waited submit (use with
+  `STRATA_NO_GRAPH=1` for per-token counts); `STRATA_VK_SKIP=label,..` records no dispatch for those kernels (timing
+  only, the text goes wrong); `STRATA_VK_DUP=label,..` records them twice. `examples/vk_decode_bench.rs` times this
+  model's decode mat-vec shapes with a CPU check and an output hash.
+
+Measured on the M2 Max (`generate`, k8v4, 1 slot, greedy, 200 tokens; ± ~1 tok/s run to run):
+
+| | Original kernels (`STRATA_VK_APPLE=0`) | This branch |
+|---|---:|---:|
+| Decode, 17-token prompt, `--mtp 0` | 27.8 tok/s | 32.3–33.4 tok/s (+17–20%) |
+| Decode, 3.5k-token prompt, `--mtp 0` | 25.3 tok/s | 30.4 tok/s (+20%) |
+| Decode, `--mtp 1` (80% of drafts accepted) | 29.3 tok/s | 38.3 tok/s (+31%) |
+| Prefill, 3.5k tokens | 432–434 tok/s | 433–435 tok/s (unchanged) |
+
+Per class (skip A/B): the Q6_K output went from 3.8 to 2.9 ms (316 GB/s in isolation against 110). Q8_0 is about 10.9
+ms either way: in isolation `gemv_g` reaches 200–250 GB/s on this model's 25 MB matrices against 150–200 for
+`gemv_q`, but most of the 392 Q8_0 dispatches a token are small (1–2 MB), where both are latency-bound. The MoE
+expert kernels (7.5 ms) are not rewritten yet.
+
+Correctness: greedy output stays coherent (short prompts, a 3.5k-token summary, `--mtp 1`, and the server), but it is
+not byte-identical to the original kernels. `gemv_g` sums f32 x, not int8 x, and in another order, so it cannot keep
+the cross-backend bitwise contract. That is why it is Apple-only. The kernels match a CPU reference to a relative
+error of 2–4e-7, against 1e-2 for the int8-x `gemv_q`.
