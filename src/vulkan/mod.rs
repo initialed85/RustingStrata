@@ -22,16 +22,17 @@ const SUBMIT_BYTES: usize = 4 << 20;
 /// Spike (MoltenVK): the kernels that use double, rebuilt in f32 by tools/gen_spirv_nof64.sh, for devices without shaderFloat64.
 const SPV_NOF64: &[(&str, &[u8])] = &[
     ("attn_merge", include_bytes!("spv_nof64/attn_merge.spv")),
+    ("vit_rope", include_bytes!("spv_nof64/vit_rope.spv")),
     ("ink_clip", include_bytes!("spv_nof64/ink_clip.spv")),
     ("kv_store", include_bytes!("spv_nof64/kv_store.spv")),
     ("norm_gate", include_bytes!("spv_nof64/norm_gate.spv")),
-    ("qsa_pool", include_bytes!("spv_nof64/qsa_pool.spv")),
     ("quant_q8", include_bytes!("spv_nof64/quant_q8.spv")),
     ("quant_xq", include_bytes!("spv_nof64/quant_xq.spv")),
+    ("qsa_pool", include_bytes!("spv_nof64/qsa_pool.spv")),
     ("rms_norm", include_bytes!("spv_nof64/rms_norm.spv")),
     ("rope_neox", include_bytes!("spv_nof64/rope_neox.spv")),
     ("situ_q", include_bytes!("spv_nof64/situ_q.spv")),
-    ("vit_rope", include_bytes!("spv_nof64/vit_rope.spv")),
+    ("swiglu_q", include_bytes!("spv_nof64/quant_xq.spv")),
 ];
 
 const SPV: &[(&str, &[u8])] = &[
@@ -205,6 +206,10 @@ struct Inner {
     gfx11: bool,
     /// The device runs fixed 64-lane subgroups, split into logical 32-lane warps.
     wave64: bool,
+    /// Spike (MoltenVK): small device buffers come from 1 GiB chunks (`Vk::sub`), because MoltenVK makes every
+    /// buffer-device-address buffer resident (useResource) on every dispatch, so thousands of buffers cost ~0.25 s a token.
+    arena_on: bool,
+    arena: Mutex<Option<(Arc<Mem>, vk::Buffer, usize)>>,
     /// No shaderFloat64 (Apple GPUs via MoltenVK): the SPV_NOF64 kernels run instead.
     no_f64: bool,
     /// The driver can require a 32-lane subgroup; MoltenVK cannot, but Apple GPUs always run 32 in compute.
@@ -511,7 +516,9 @@ impl Vk {
             && std::env::var_os("STRATA_VK_DP_OLD").is_none();
         if coop { exts.push(ash::khr::cooperative_matrix::NAME.as_ptr()) }
         // A portability (MoltenVK) device must have VK_KHR_portability_subset enabled when it lists it.
-        if has(ash::khr::portability_subset::NAME) { exts.push(ash::khr::portability_subset::NAME.as_ptr()) }
+        let portability = has(ash::khr::portability_subset::NAME);
+        if portability { exts.push(ash::khr::portability_subset::NAME.as_ptr()) }
+        let arena_on = (portability || std::env::var_os("STRATA_VK_ARENA").is_some()) && std::env::var_os("STRATA_VK_NO_ARENA").is_none();
         let mut fdc = vk::PhysicalDeviceCoherentMemoryFeaturesAMD::default();
         let amd_coherent = has(ash::amd::device_coherent_memory::NAME) && {
             unsafe { instance.get_physical_device_features2(pd, &mut vk::PhysicalDeviceFeatures2::default().push_next(&mut fdc)) };
@@ -613,7 +620,7 @@ impl Vk {
         let ts_period = limits.timestamp_period;
         let rcp_d = dev_props.vendor_id == 0x1002;
         let gqa1 = rcp_d && drv.driver_id != vk::DriverId::MESA_RADV && std::env::var_os("STRATA_ATT_GQA_MIN").is_none();
-        let inner = Inner { _entry: entry, instance, pd, dev, queue, tq, qfs: [qf, tf.unwrap_or(qf)], csem, tsem, mem, budget, freed: Default::default(), margin: Default::default(), igpu, gfx11, wave64, no_f64, sg_req, rcp_d, gqa1, coop, dp_tile, coop_i8, dp4, amd_coherent, amd_plain, cr, llama: crate::cuda::llama_numerics() as u32, kv_k_mode, kv_v_mode, smem_limit, ts_period, stats, layout, st: Mutex::new(st) };
+        let inner = Inner { _entry: entry, instance, pd, dev, queue, tq, qfs: [qf, tf.unwrap_or(qf)], csem, tsem, mem, budget, freed: Default::default(), margin: Default::default(), igpu, gfx11, wave64, arena_on, arena: Mutex::new(None), no_f64, sg_req, rcp_d, gqa1, coop, dp_tile, coop_i8, dp4, amd_coherent, amd_plain, cr, llama: crate::cuda::llama_numerics() as u32, kv_k_mode, kv_v_mode, smem_limit, ts_period, stats, layout, st: Mutex::new(st) };
         let staging = inner.buffer(STAGING, HOST)?;
         let map = unsafe { inner.dev.map_memory(staging.1, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) };
         let mut st = inner.st();
@@ -691,8 +698,11 @@ impl Inner {
         let buf = unsafe { self.dev.create_buffer(&bi, None) }?;
         let req = unsafe { self.dev.get_buffer_memory_requirements(buf) };
         // Memory the GPU does not cache (AMD flags 0xc0) only when asked for: it would be slow for anything else.
+        // Unified memory (Apple via MoltenVK): every host-visible type is also device-local, so a host buffer takes one.
+        let uma = (0..self.mem.memory_type_count as usize).map(|i| self.mem.memory_types[i].property_flags)
+            .filter(|f| f.contains(vk::MemoryPropertyFlags::HOST_VISIBLE)).all(|f| f.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL));
         let ok = |f: vk::MemoryPropertyFlags, want| f.contains(want) && (f & vk::MemoryPropertyFlags::from_raw(0xc0) & !want).is_empty()
-            && (!f.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL) || want.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL));
+            && (uma || !f.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL) || want.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL));
         // On an iGPU, device-local and GTT heaps live in the same LPDDR: fall back to HOST if DEVICE heap is full.
         let candidates: Vec<vk::MemoryPropertyFlags> = if wants == DEVICE && self.igpu {
             wants.iter().chain(HOST.iter()).copied().collect()
@@ -1046,8 +1056,37 @@ impl Vk {
         Ok(())
     }
 
+    /// Spike (MoltenVK): a zeroed device buffer of up to 64 MiB carved from the current 1 GiB chunk (bump allocated;
+    /// a chunk is freed when its last sub-buffer is dropped). `None` when off or too big.
+    fn sub(&self, bytes: usize) -> anyhow::Result<Option<Buf>> {
+        const CHUNK: usize = 1 << 30;
+        const MAX: usize = 64 << 20;
+        if !self.0.arena_on || bytes > MAX { return Ok(None); }
+        let size = bytes.max(1).next_multiple_of(256);
+        let mut a = self.0.arena.lock().unwrap();
+        if a.as_ref().is_none_or(|c| c.2 + size > CHUNK) {
+            let (buf, mem) = self.0.buffer(CHUNK, DEVICE)?;
+            let addr = unsafe { self.0.dev.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buf)) };
+            self.0.st().bufs.insert(addr, (buf, CHUNK));
+            *a = Some((Arc::new(Mem { vk: self.0.clone(), buf, mem, addr, device_bytes: CHUNK }), buf, 0));
+        }
+        let c = a.as_mut().unwrap();
+        let off = c.2;
+        c.2 += size;
+        let (owner, buf) = (c.0.clone(), c.1);
+        drop(a);
+        let mut st = self.0.st();
+        let cb = self.0.open_cb(&mut st)?;
+        unsafe { self.0.dev.cmd_fill_buffer(cb, buf, off as u64, size as u64, 0) };
+        self.0.barrier(cb, false);
+        drop(st);
+        let addr = owner.addr + off as u64;
+        Ok(Some(Buf::new(addr, bytes, owner)))
+    }
+
     /// A zeroed buffer of `bytes` in memory `wants`; unless `DEVICE`, mapped, with its host pointer.
     fn buf(&self, bytes: usize, wants: &[vk::MemoryPropertyFlags]) -> anyhow::Result<(Buf, *mut u8)> {
+        if wants == DEVICE && let Some(b) = self.sub(bytes)? { return Ok((b, std::ptr::null_mut())); }
         let (buf, mem) = self.0.buffer(bytes, wants)?;
         let host = wants != DEVICE;
         let addr = unsafe { self.0.dev.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buf)) };
