@@ -1290,8 +1290,10 @@ impl Vk {
     /// Apple GPUs: `gemv_g` (ggml-metal's mapping, f32 x) for the types it has, when the caller passed x. Rows a
     /// workgroup. STRATA_VK_GEMV_G=0 keeps gemv_q.
     fn gemv_g_rows(&self, ty: GgmlType, cols: usize, nt: usize, x: u64) -> Option<usize> {
-        static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if !self.0.apple || x == 0 || nt > 4 || cols % 256 != 0 || *OFF.get_or_init(|| std::env::var("STRATA_VK_GEMV_G").is_ok_and(|v| v == "0")) { return None }
+        static SEL: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+        let sel = SEL.get_or_init(|| std::env::var("STRATA_VK_GEMV_G").ok());  // "0" off; else a list of type names
+        if !self.0.apple || x == 0 || nt > 4 || cols % 256 != 0 || sel.as_deref() == Some("0") { return None }
+        if let Some(l) = sel { if !l.split(',').any(|n| n == ty.name()) { return None } }
         match ty { GgmlType::Q8_0 => Some(8), GgmlType::Q6K | GgmlType::Q4K => Some(4), _ => None }
     }
 
