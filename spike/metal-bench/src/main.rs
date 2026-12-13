@@ -107,7 +107,7 @@ fn bytes_of<T: Copy>(v: &T) -> Vec<u8> {
 
 #[repr(C)]
 #[derive(Clone, Copy)]
-struct MvArgs { w: u64, x: u64, y: u64, ids: u64, w_expert_stride: u64, rows: u32, cols: u32, x_per_expert: u32 }
+struct MvArgs { w: u64, x: u64, y: u64, ids: u64, tab: u64, w_expert_stride: u64, rows: u32, cols: u32, x_per_expert: u32 }
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -209,7 +209,7 @@ fn q4k_bench(g: &Gpu) -> Result<Results> {
     let ids = g.buf(32)?;
     ids.slice::<i32>().copy_from_slice(&ids_v);
 
-    let a = MvArgs { w: w.addr(), x: x.addr(), y: y.addr(), ids: 0, w_expert_stride: 0, rows: rows as u32, cols: cols as u32, x_per_expert: 0 };
+    let a = MvArgs { w: w.addr(), x: x.addr(), y: y.addr(), ids: 0, tab: 0, w_expert_stride: 0, rows: rows as u32, cols: cols as u32, x_per_expert: 0 };
     let rows_per_tg = 4;
     g.run(&mv, &bytes_of(&a), &[&w, &x, &y], [rows / rows_per_tg, 1, 1], [64, 1, 1], 0, 1)?;
     let mv_y = y.slice::<f32>()[..rows].to_vec();
@@ -225,7 +225,7 @@ fn q4k_bench(g: &Gpu) -> Result<Results> {
     // MoE decode shapes: 8 of 256 experts. gate/up: [512 x 2048] per expert, shared x. down: [2048 x 512], x per expert.
     for (name, er, ec, xpe) in [("moe gate/up 8x[512x2048]", 512usize, 2048usize, 0u32), ("moe down 8x[2048x512]", 2048, 512, 1)] {
         let stride = er * ec / 256 * 144;
-        let a = MvArgs { w: w.addr(), x: x.addr(), y: y.addr(), ids: ids.addr(), w_expert_stride: stride as u64, rows: er as u32, cols: ec as u32, x_per_expert: xpe };
+        let a = MvArgs { w: w.addr(), x: x.addr(), y: y.addr(), ids: ids.addr(), tab: 0, w_expert_stride: stride as u64, rows: er as u32, cols: ec as u32, x_per_expert: xpe };
         g.run(&mv, &bytes_of(&a), &[&w, &x, &y, &ids], [er / rows_per_tg, 1, 8], [64, 1, 1], 0, 1)?;
         // correctness: expert 2, rows 0..64
         let yv = y.slice::<f32>();
@@ -396,7 +396,7 @@ fn dispatch_overhead(g: &Gpu) -> Result<()> {
     w.slice::<u8>().copy_from_slice(&random_q4k(rows, cols, 3));
     let x = g.buf(cols * 4)?;
     let y = g.buf(rows * 4)?;
-    let a = MvArgs { w: w.addr(), x: x.addr(), y: y.addr(), ids: 0, w_expert_stride: 0, rows: rows as u32, cols: cols as u32, x_per_expert: 0 };
+    let a = MvArgs { w: w.addr(), x: x.addr(), y: y.addr(), ids: 0, tab: 0, w_expert_stride: 0, rows: rows as u32, cols: cols as u32, x_per_expert: 0 };
     for reps in [1usize, 1700] {
         let mut best = f64::MAX;
         for _ in 0..5 { best = best.min(g.run(&mv, &bytes_of(&a), &[&w, &x, &y], [rows / 4, 1, 1], [64, 1, 1], 0, reps)?) }
@@ -434,9 +434,156 @@ fn dispatch_overhead(g: &Gpu) -> Result<()> {
     Ok(())
 }
 
+/// Random blocks of `ty` with a sane f16 scale (byte 0, Q6_K's at 208; Q4_K's dmin at 2), like tests/kernels.rs.
+fn random_blocks(ty: GgmlType, rows: usize, cols: usize, seed: u32) -> Vec<u8> {
+    let mut r = Rng(seed.wrapping_mul(2654435761) | 1);
+    if ty == GgmlType::F32 { return (0..rows * cols).flat_map(|_| r.f().to_le_bytes()).collect() }
+    let (bb, be) = (ty.block_bytes(), ty.block_elems());
+    let mut v = vec![0u8; rows * cols / be * bb];
+    for b in v.chunks_mut(bb) {
+        for x in b.iter_mut() { *x = r.next() as u8 }
+        let at = if ty == GgmlType::Q6K { 208 } else { 0 }; // tests/kernels.rs random_tensor's table
+        b[at..at + 2].copy_from_slice(&half::f16::from_f32(0.01 + (r.next() % 100) as f32 * 1e-4).to_le_bytes());
+        if ty == GgmlType::Q4K { b[2..4].copy_from_slice(&half::f16::from_f32(0.01 + (r.next() % 100) as f32 * 1e-4).to_le_bytes()) }
+    }
+    v
+}
+
+fn read_bw(g: &Gpu) -> Result<f64> {
+    let n = 1usize << 30;
+    let src = g.buf(n)?;
+    src.slice::<f32>().iter_mut().enumerate().for_each(|(i, v)| *v = (i & 1023) as f32);
+    let out = g.buf(16)?;
+    let pso = g.pso("bw_read")?;
+    let n4 = (n / 16) as u32;
+    let mut best = 0f64;
+    for _ in 0..3 {
+        let cb = g.q.commandBuffer().unwrap();
+        let enc = cb.computeCommandEncoder().unwrap();
+        enc.setComputePipelineState(&pso);
+        unsafe {
+            enc.setBuffer_offset_atIndex(Some(&src.buf), 0, 0);
+            enc.setBuffer_offset_atIndex(Some(&out.buf), 0, 1);
+            enc.setBytes_length_atIndex(NonNull::new(&n4 as *const u32 as *mut c_void).unwrap(), 4, 2);
+        }
+        for _ in 0..5 { enc.dispatchThreadgroups_threadsPerThreadgroup(MTLSize { width: 256, height: 1, depth: 1 }, MTLSize { width: 1024, height: 1, depth: 1 }) }
+        enc.endEncoding(); cb.commit(); cb.waitUntilCompleted();
+        best = best.max(5.0 * n as f64 / (cb.GPUEndTime() - cb.GPUStartTime()) / 1e9);
+    }
+    Ok(best)
+}
+
+/// `--matvec`: decode mat-vec per quant type at real tensor sizes, native Metal against Strata's Vulkan `gemv` on
+/// MoltenVK (int8-activation `gemv_q`, or float-activation `gemv_qf` with STRATA_VK_GEMV_F=1).
+fn matvec_types(g: &Gpu, vulkan: bool) -> Result<()> {
+    use rusting_strata::backend::{self, GpuTensor};
+    let peak = read_bw(g)?;
+    let vk_mode = match std::env::var("STRATA_VK_GEMV_F").ok().as_deref() {
+        Some("1") => "gemv_qf (f32 x)",
+        Some("2") => "gemv_q4k_g for Q4_K (ggml mapping, f32 x), else gemv_qf",
+        _ => "gemv_q (int8 x)",
+    };
+    println!("== Decode mat-vec per type (streaming-read peak {peak:.0} GB/s; Vulkan path: {vk_mode})");
+    let vk = if vulkan { Some(backend::open(Some("vulkan"), 0)?) } else { None };
+    let grid: Vec<u32> = rusting_strata::quant::tables::IQ3S_GRID.to_vec();
+    let tab = g.buf(grid.len() * 4)?;
+    tab.slice::<u32>().copy_from_slice(&grid);
+    // (label, type, rows, cols, Metal kernel, rows per threadgroup)
+    let cases = [
+        ("IQ3_S experts gate/up (blk.0 ffn_gate_exps)", GgmlType::IQ3S, 131072usize, 2048usize, "mv_iq3s", 8usize),
+        ("IQ4_XS experts gate/up (ffn_gate_exps)", GgmlType::IQ4XS, 131072, 2048, "mv_iq4xs", 4),
+        ("Q4_K experts down (ffn_down_exps)", GgmlType::Q4K, 524288, 512, "mv_q4k", 4),
+        ("Q4_K, 2048 columns (blk.40 ffn_gate_exps)", GgmlType::Q4K, 131072, 2048, "mv_q4k", 4),
+        ("Q8_0 dense (4 x attn_qkv_gate)", GgmlType::Q8_0, 49152, 2048, "mv_q8_0", 8),
+        ("Q6_K output (first 65536 rows of output.weight; no Metal kernel in the spike)", GgmlType::Q6K, 65536, 2048, "", 0),
+        ("F32 router (41 x ffn_gate_inp stacked)", GgmlType::F32, 10496, 2048, "", 0),
+    ];
+    let mut r = Rng(5);
+    let xv: Vec<f32> = (0..2048).map(|_| r.f()).collect();
+    for (label, ty, rows, cols, kname, rpt) in cases {
+        let wv = random_blocks(ty, rows, cols, rows as u32 ^ cols as u32);
+        let rb = ty.row_bytes(cols as u64);
+        let sample: Vec<usize> = (0..256).map(|i| (i * 2654435761usize) % rows).collect();
+        let want: Vec<f64> = sample.iter().map(|&rw| {
+            let mut d = vec![0f32; cols];
+            dequant_row(ty, &wv[rw * rb..(rw + 1) * rb], &mut d);
+            dot(&d, &xv[..cols])
+        }).collect();
+        let mut m_bw = 0.0;
+        if kname.is_empty() {
+            print!("  {label}: {rows}x{cols} {} ({:.0} MiB)\n    Metal: not ported in the spike", ty.name(), wv.len() as f64 / 1048576.0);
+        } else {
+        // Metal
+        let w = g.buf(wv.len())?;
+        w.slice::<u8>().copy_from_slice(&wv);
+        let x = g.buf(cols * 4)?;
+        x.slice::<f32>().copy_from_slice(&xv[..cols]);
+        let y = g.buf(rows * 4)?;
+        let pso = g.pso(kname)?;
+        let a = MvArgs { w: w.addr(), x: x.addr(), y: y.addr(), ids: 0, tab: tab.addr(), w_expert_stride: 0, rows: rows as u32, cols: cols as u32, x_per_expert: 0 };
+        let used = [&w, &x, &y, &tab];
+        g.run(&pso, &bytes_of(&a), &used, [rows / rpt, 1, 1], [64, 1, 1], 0, 1)?;
+        let got: Vec<f32> = sample.iter().map(|&rw| y.slice::<f32>()[rw]).collect();
+        let m_err = rel_err(&got, &want);
+        let mut t = f64::MAX;
+        for _ in 0..3 { t = t.min(g.run(&pso, &bytes_of(&a), &used, [rows / rpt, 1, 1], [64, 1, 1], 0, 30)? / 30.0) }
+        m_bw = wv.len() as f64 / t / 1e9;
+        print!("  {label}: {rows}x{cols} {} ({:.0} MiB)\n    Metal {kname}: {m_bw:.0} GB/s ({:.0}% of peak), rel err {m_err:.1e}",
+            ty.name(), wv.len() as f64 / 1048576.0, 100.0 * m_bw / peak);
+        }
+        if let Some(vk) = &vk {
+            let wb = vk.alloc(wv.len())?;
+            vk.htod(&wv, &wb, 0)?;
+            let wt = GpuTensor::new(ty, rows, cols, wb);
+            let xb = vk.alloc(cols * 4)?;
+            vk.htod(unsafe { std::slice::from_raw_parts(xv.as_ptr() as *const u8, cols * 4) }, &xb, 0)?;
+            let yb = vk.alloc(rows * 4)?;
+            vk.gemv(&wt, xb.addr(), yb.addr())?;
+            vk.sync()?;
+            let mut yv = vec![0u8; rows * 4];
+            vk.dtoh(&yb, 0, &mut yv)?;
+            let got: Vec<f32> = sample.iter().map(|&rw| f32::from_le_bytes(yv[rw * 4..rw * 4 + 4].try_into().unwrap())).collect();
+            let v_err = rel_err(&got, &want);
+            let mut t = f64::MAX;
+            for _ in 0..3 {
+                let t0 = Instant::now();
+                for _ in 0..30 { vk.gemv(&wt, xb.addr(), yb.addr())? }
+                vk.sync()?;
+                t = t.min(t0.elapsed().as_secs_f64() / 30.0);
+            }
+            let v_bw = wv.len() as f64 / t / 1e9;
+            print!("\n    Vulkan {vk_mode}: {v_bw:.0} GB/s ({:.0}% of peak), rel err {v_err:.1e}", 100.0 * v_bw / peak);
+            if m_bw > 0.0 { print!("; Metal is {:.1}x", m_bw / v_bw) }
+        }
+        println!();
+    }
+    if let Some(vk) = &vk {
+        // Per-dispatch cost through MoltenVK: 1,700 tiny dependent GEMVs (Strata records a barrier after each), as one
+        // decode token's worth, against the native serial-encoder figure from the default run.
+        let (rows, cols) = (64usize, 256usize);
+        let wv = random_blocks(GgmlType::Q4K, rows, cols, 3);
+        let wb = vk.alloc(wv.len())?;
+        vk.htod(&wv, &wb, 0)?;
+        let wt = GpuTensor::new(GgmlType::Q4K, rows, cols, wb);
+        let xb = vk.alloc(cols * 4)?;
+        let yb = vk.alloc(rows * 4)?;
+        let mut best = f64::MAX;
+        for _ in 0..5 {
+            let t0 = Instant::now();
+            for _ in 0..1700 { vk.gemv(&wt, xb.addr(), yb.addr())? }
+            vk.sync()?;
+            best = best.min(t0.elapsed().as_secs_f64());
+        }
+        let per = if vk_mode.starts_with("gemv_q (") { 2.0 } else { 1.0 };
+        println!("  Vulkan: 1700 tiny gemv calls ({} dispatches each) + sync: {:.2} ms, {:.2} us a dispatch", per, best * 1e3, best * 1e6 / (1700.0 * per));
+    }
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let no_vk = std::env::args().any(|a| a == "--no-vulkan");
     let g = Gpu::new()?;
+    if std::env::args().any(|a| a == "--matvec") { return matvec_types(&g, !no_vk) }
     device_query(&g);
     println!("== Peaks");
     // read bandwidth + mma peaks

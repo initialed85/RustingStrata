@@ -1,0 +1,59 @@
+#version 460
+// Spike (macOS / MoltenVK, docs/metal-backend-feasibility.md): gemv_q with float activations. y[t * ys + row] =
+// W[row] . x[t] for t < nt, x read as f32 (nt rows of cols floats), each lane's 8 weights decoded by qw_sb as in
+// gemv_q and multiplied in f32: no quant_xq and no int8 dot product, which Apple GPUs emulate. Not bit-identical to
+// gemv_q (x is not rounded to int8). One subgroup per row, 8 rows per workgroup. With
+// cols % 256 != 0 the lanes whose 8 values lie inside the partial last super-block also read it.
+// Supports dual-matrix gemvq2 (rows..rows+rows2 read from w2 into y2) and indexed gemv_rows (I32 ids).
+// nt is specialization constant 5, as CUDA's template NT: a runtime count leaves acc indexed dynamically.
+layout(local_size_x = 256) in;
+#include "common.glsl"
+#define SHARED_TABLES
+#include "deq.glsl"
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer FV4 { vec4 v[]; };
+#extension GL_EXT_control_flow_attributes : require
+
+layout(push_constant) uniform P { U8 w; F32 x; F32 y; uint64_t w2; uint64_t y2; I32 ids; uint ys; uint rows; uint rows2; uint cols; float sc1; float sc2; } p;
+layout(constant_id = 5) const uint NT = 1;
+
+void sb_step(U8 w, uint row, uint lane, uint s, bool full, inout precise float acc[NT]) {
+    uint lo, hi; float d, m;
+    qw_sb(w, row * rowb(p.cols) + s * SBB, lane, full, lo, hi, d, m);
+    float q[8];
+    [[unroll]] for (uint i = 0; i < 4; i++) { q[i] = float(bitfieldExtract(int(lo), int(8 * i), 8)); q[i + 4] = float(bitfieldExtract(int(hi), int(8 * i), 8)); }
+    [[unroll]] for (uint t = 0; t < NT; t++) {
+        uint o = (t * p.cols + s * 256 + lane * 8) / 4;
+        vec4 a = FV4(uint64_t(p.x)).v[o], c = FV4(uint64_t(p.x)).v[o + 1];
+        float dot = q[0] * a.x + q[1] * a.y + q[2] * a.z + q[3] * a.w + q[4] * c.x + q[5] * c.y + q[6] * c.z + q[7] * c.w;
+        acc[t] = fma(d, dot, acc[t]);
+        if (MIN) acc[t] = fma(-m, (a.x + a.y + a.z + a.w) + (c.x + c.y + c.z + c.w), acc[t]);  // types with a min
+    }
+}
+
+void main() {
+    uint row = gl_WorkGroupID.x * 8 + WARP, lane = LANE, tot = p.rows + p.rows2;
+    load_tables();
+    if (row >= tot) return;
+    bool sec = row >= p.rows;
+    U8 w = sec ? U8(p.w2) : p.w;
+    uint lr = sec ? (row - p.rows) : row;
+    uint wrow = (!sec && uint64_t(p.ids) != 0) ? uint(p.ids.v[lr]) : lr;
+    uint nsb = p.cols >> 8;
+    precise float acc[NT];
+    [[unroll]] for (uint t = 0; t < NT; t++) acc[t] = 0.0;
+    // Four super-blocks per iteration so their loads overlap (kernels.cu: unroll 4); the sums keep their order.
+    uint s = 0;
+    if (NT <= 4) {
+        for (; s + 4 <= nsb; s += 4) [[unroll]] for (uint j = 0; j < 4; j++) sb_step(w, wrow, lane, s + j, true, acc);
+    }
+    for (; s + 2 <= nsb; s += 2) [[unroll]] for (uint j = 0; j < 2; j++) sb_step(w, wrow, lane, s + j, true, acc);
+    for (; s < nsb; s++) sb_step(w, wrow, lane, s, true, acc);
+    if ((p.cols & 255) > lane * 8) sb_step(w, wrow, lane, nsb, false, acc);
+    F32 y = sec ? F32(p.y2) : p.y;
+    uint ys = sec ? p.rows2 : p.ys;
+    float sc = sec ? p.sc2 : p.sc1;
+    [[unroll]] for (uint t = 0; t < NT; t++) {
+        float a = warp_sum(acc[t]);
+        if (lane == 0) y.v[t * ys + lr] = a * sc;
+    }
+}

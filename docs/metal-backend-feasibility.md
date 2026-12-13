@@ -21,6 +21,16 @@ Estimated whole-model speed, with Metal kernels ported from Strata's GLSL plus g
 | Decode (`--mtp 0`) | 25–28 tok/s | 65–80 tok/s | 55–70 tok/s |
 | Prefill | 350–440 tok/s | 800–1200 tok/s | 700–1000 tok/s |
 
+**Follow-up result ([section 7](#7-the-cheaper-test-better-mat-vec-in-the-existing-vulkan-shaders-follow-up-same-day)).**
+
+- **Activations are not the gap.** A float-activation version of Strata's Vulkan mat-vec wins nothing.
+- **The work mapping is.** A GLSL port of ggml's Q4_K work mapping runs through MoltenVK at native Metal speed (2.5–2.8×
+  today's kernel). Rewriting the mat-vec shaders would cost 1–2 weeks, but it only accounts for about 5 of the M2's
+  36–39 ms a token: +15–25% decode.
+- **The rest of the M2's token time is unexplained.** That leaves 23–26 ms, and the decode estimate above assumes a
+  Metal backend removes most of it. Profile an M2 token before committing to Metal.
+- **Upkeep**: [section 8](#8-what-maintaining-a-metal-backend-involves).
+
 Effort: an MVP that decodes only would take about 3–4 weeks. Reaching parity (prefill, MoE, MTP, tests) would take
 about 8–12 weeks for one person. The largest ongoing cost is maintenance: Strata would have a fourth set of kernels.
 
@@ -142,8 +152,8 @@ mailbox, the GEMM tile lists, QSA selection, and turbo KV (deferred).
 The IEEE helpers (`fdiv`, `sqrt_`, `expf_`, `f2h`) port unchanged; the microbenchmark ports `fdiv` and `f2h`.
 
 **Numerics choice for mat-vec.** Strata's `gemv_q` quantizes x to int8 and uses packed int8 dot products, the CUDA
-numerics that `tests/kernels.rs` compares bit for bit across backends. Apple GPUs have no int8 dot. MoltenVK emulates
-it, and that is most of the 3× gemv gap measured below.
+numerics that `tests/kernels.rs` compares bit for bit across backends. Apple GPUs have no int8 dot, and MoltenVK emulates
+it. Section 7 found that this emulation is *not* what makes the gemv slow: the work mapping is.
 
 Two options:
 
@@ -371,10 +381,186 @@ proving parity, not new design.
    on Linux, not speed.
 7. **Toolchain.** Runtime compile avoids needing Xcode, but a first run compiles the whole kernel set (expect a few
    seconds; Metal caches it afterwards). `objc2-metal` is 0.x, so expect API churn on upgrades.
-8. **A cheaper alternative exists for part of the gain.** The 3× decode gap is mostly the emulated int8-dot `gemv_q` on
-   MoltenVK. A float-x GLSL mat-vec in the existing Vulkan backend might recover a good share of decode at a fraction of
-   the cost. It would not get `simdgroup_matrix` prefill, residency control or no-copy weights. That makes it worth a
-   1–2 day experiment before Phase 1, as a fallback and a yardstick.
+8. **The decode estimate rests on an unmeasured assumption.** The mat-vec gap can be closed in the existing GLSL.
+   [Section 7](#7-the-cheaper-test-better-mat-vec-in-the-existing-vulkan-shaders-follow-up-same-day) shows a
+   ggml-style Q4_K shader through MoltenVK runs at native Metal speed. That leaves 23–26 ms of each M2 token
+   unexplained. Profile an M2 token before Phase 1; if that time is in Strata's kernels rather than in MoltenVK, a Metal
+   backend alone will not reach the headline decode numbers.
+
+## 7. The cheaper test: better mat-vec in the existing Vulkan shaders (follow-up, same day)
+
+Question: how much of the MoltenVK decode gap could a change to Strata's GLSL win back, before anyone commits to
+Metal? I tested three Vulkan mat-vec variants through MoltenVK against native Metal on this M3 Max. The weights are
+synthetic, at the real tensor sizes; the harness is `metal-bench --matvec`, and the output is in
+`spike/metal-bench/results-m3max-matvec-mode{0,1,2}.txt`. The two new shaders sit behind `STRATA_VK_GEMV_F` in
+`Vk::gemvq`, and the default path is unchanged:
+
+- **mode 0**: today's `gemv_q`. It quantizes x to int8 with `quant_xq`, then takes one subgroup per row, each lane
+  holding 8 values of every super-block, with int8 dot products.
+- **mode 1**: `gemv_qf.comp`. The same kernel and the same weight decode (`qw_sb`), but x is read as f32. There is no
+  `quant_xq` and no int8 dot.
+- **mode 2**: `gemv_q4k_g.comp`, for Q4_K only. ggml-metal's Q4_K mat-vec mapping ported to GLSL: 2 rows a subgroup,
+  each lane covering 32 values of a super-block, 4 super-blocks in flight, f32 x.
+
+GB/s, with % of the 300 GB/s spec (the streaming-read probe reads 271–292, so a few kernels show above 100% of it):
+
+| Tensor (real size) | Bytes a token | Vulkan mode 0 (int8 x, today) | Vulkan mode 1 (f32 x) | Vulkan mode 2 (ggml mapping) | Native Metal (ggml kernels) |
+|---|---:|---:|---:|---:|---:|
+| IQ3_S expert gate/up, 131072 × 2048 | 0.17 GB | 85 (28%) | 81 (27%) | — | 249 (83%) |
+| IQ4_XS expert gate/up, 131072 × 2048 | 0.14 GB | 100 (33%) | 104 (35%) | — | 295 (98%) |
+| Q4_K expert down, 524288 × 512 | 0.19 GB | 101 (34%) | 71 (24%) | **255 (85%)** | 255 (85%) |
+| Q4_K, 131072 × 2048 | | 106 (35%) | 83 (28%) | **297 (99%)** | 303 (100%) |
+| Q8_0 dense, 49152 × 2048 | 1.86 GB | 225 (75%) | 219 (73%) | — | 269–314 (90–100%) |
+| Q6_K output, 65536 × 2048 | 0.42 GB | 145 (48%) | 122 (41%) | — | not ported |
+| F32 router (`gemv_f`, unchanged) | 0.09 GB | 290 (97%) | 288 | 284 | not ported |
+
+Every variant matches Strata's CPU dequant: the f32-x kernels to a relative error of 3e-7, and `gemv_q` to 1e-2
+because x is rounded to int8.
+
+What it shows:
+
+- **Float activations win nothing.** Mode 1 is equal or slower on every type. The int8 dot product, emulated on Apple
+  GPUs, is not the bottleneck. That corrects what I wrote earlier in this doc.
+- **The work mapping is the bottleneck, and fixing it in GLSL recovers all of it.** The ggml-style Q4_K shader runs
+  through MoltenVK at **the same speed as native Metal** (255 and 297 GB/s, 2.5–2.8× today's `gemv_q`). So SPIR-V
+  through MoltenVK is not what is slow. Today's kernel does a full scale/header decode on every lane for only 8 values,
+  in one row a subgroup. Q8_0, whose decode is two loads, already gets 75% on the same mapping.
+- **Not yet tried**: the same rewrite for IQ3_S, IQ4_XS, Q6_K and Q8_0, plus `moe_gemv_q`, the kernel the routed
+  experts actually go through in decode, which shares `qw_sb`. Q4_K suggests each can reach 85–100%.
+
+### Bit-exactness
+
+Strata's tests compare backends bit for bit: `tests/kernels.rs` asserts "differs from the first backend" for gemv and
+MoE gemv, and a GEMM test does the same. Today `gemv_q` agrees with CUDA and HIP because every backend runs the same
+int8 dot products and the same order of float sums: each lane's sequential `fma` over super-blocks, then a
+`subgroupShuffleXor` tree.
+
+- **Mode 1 breaks that contract.** x is not rounded to int8, so the result is a different, and more accurate, number.
+- **The ggml mapping breaks it even if it reads int8 x.** The integer dots stay exact, but the float sums run in a
+  different order, so the last bits differ.
+- **A contract-keeping fast kernel looks possible but is unproven.** Keep each lane owning the same 8 values of each
+  super-block, summed in the same order, so the result is unchanged. Take the speed from elsewhere: several rows a
+  subgroup, sharing the x loads, and a header loaded once and shuffled, as the `full` Q3_K/Q6_K paths already do.
+
+Does it matter?
+
+- **Not for the handoff**: the KV bytes do not depend on it, and Mac continuations already diverge from Linux after
+  about 30 tokens.
+- **Not much for Ed's fork**: the f32-x result is more accurate.
+- **It does matter upstream.** Bitwise agreement across backends is how this project catches kernel bugs, and the
+  roadmap requires greedy output to stay unchanged by default.
+
+A float or remapped kernel should therefore come as an Apple-only option with a tolerance in the tests, the way `hip` is
+already exempt in the `conv_seq` check, or as the contract-keeping version above.
+
+### What it implies for whole-model decode
+
+Mat-vec time a token on the M3 Max, from the table above:
+
+- **Today's `gemv_q` rates**: about 17 ms (8.3 of it Q8_0, 2.9 Q6_K, 2.0 Q4_K, 3.5 IQ, 0.6 float).
+- **With every quant type at the ggml-mapping rates**: about 10.5 ms, which is what native Metal measures too.
+- **Saving**: about 7 ms a token on the M3, or roughly 5 ms on the M2 (a third more bandwidth).
+
+Today the M2 decodes at 25.5–28 tok/s, which is 36–39 ms a token. Its mat-vec share, scaled from the M3, is about
+13 ms, so **about 23–26 ms of each M2 token is not mat-vec bandwidth**. It might be:
+
+- dispatches and barriers (measured through MoltenVK at 2.6–4.5 µs a dispatch here, about 5 ms for 1,700);
+- the MoE path through `moe_gemv_q`;
+- attention, the DeltaNet state traffic;
+- the per-token host sync and sampling, the PLE row reads on the CPU.
+
+So:
+
+- **GLSL mat-vec rewrite alone** (all quant types, plus `moe_gemv_q`): M2 about 31–34 ms a token, so **29–33 tok/s
+  (+15–25%)**. M3 Max about the same tok/s, since its lower bandwidth is offset by the larger relative saving.
+  That costs 1–2 weeks of shader work, needs no new backend, and also serves the roadmap item "Vulkan as fast as CUDA".
+- **The 65–80 tok/s Metal estimate** in the headline assumes the other 23–26 ms shrink to about 5. This test cannot
+  confirm that. Whether those milliseconds are specific to MoltenVK (which a Metal backend removes) or specific to
+  Strata's kernels (which Metal does not fix by itself) is the deciding question.
+
+**The next step**: profile one M2 decode token. Use `xcrun xctrace record --template 'Metal System Trace'`, which sees
+MoltenVK's Metal encoders, alongside `sample <pid>`. That splits GPU time from CPU sync before anyone commits to Phase
+1. Both commands are in Follow-ups.
+
+## 8. What maintaining a Metal backend involves
+
+**How fast upstream moves.** The repository history starts on 2026-10-06. In about ten weeks it has:
+
+| | Commits | Of which, last 30 days |
+|---|---:|---:|
+| All | 2,004 | |
+| Touching `src/vulkan/shaders` | 128 | 37 (2,403 lines added over 59 files) |
+| Touching `src/cuda/kernels.cu` | 265 | 157 |
+| Touching `src/hip` | 136 | |
+| Touching `src/backend.rs` | 139 | 114 trait-method lines added or changed |
+
+New GLSL files: 45 in the initial Vulkan port (16–17 Oct), then 42 more from 30 Oct to 1 Dec, about 7 a week, almost
+all for new models (Inkling 2, Hy4, Gemma 4, DeepSeek, vision, ...) or new features (QSA, PLE, MTP, turbo KV). The
+roadmap says new architectures come first.
+
+**What each model or feature would cost on a fourth backend.**
+
+- **New model architecture** (new attention or routing variant, new norms): typically 3–10 new kernels.
+  - Ported by hand from GLSL: about 1–2 days for the easy ones and 1–2 weeks for an attention or GEMM variant.
+  - Upstream will not do that work. A Metal backend fails loudly ("not implemented") on models it has not caught up
+    with, as the Vulkan backend does for turbo KV.
+- **Kernel changes that keep numerics**: shapes, fused variants, bug fixes. 30–40 shader commits a month land, and
+  each needs at least a look; some need the same edit in MSL.
+- **New backend-trait methods**: 114 lines changed in 30 days. Most have defaults that bail out, so nothing breaks at
+  compile time, but the feature does not work on Metal until someone implements it.
+
+**One way to cut that cost.** Reuse Vulkan's kernels, as HIP reuses CUDA's.
+
+- Translate each `.comp` to MSL at build time with SPIRV-Cross (`spirv-cross --msl`, the translator inside MoltenVK).
+  Buffer device addresses become `device T*`, and push constants become a constant buffer.
+- Hand-write MSL only for the hot kernels: mat-vec, GEMM, attention.
+- New GLSL kernels then arrive on Metal for free.
+- Fit with this test's result: MoltenVK's translation runs a good kernel at native speed.
+
+The cost of that route: a SPIRV-Cross step in the build, and generated MSL that is hard to debug.
+
+**Apple toolchain and OS churn.**
+
+- **Metal itself is stable and backward compatible.** Metal 3 APIs from 2022 still work on macOS 26.
+- **New features are opt-in**: Metal 4's `MTL4*` command buffers and argument tables, residency sets (macOS 15+), and
+  the tensor API (M5+).
+- **What does churn:**
+  - The shader compiler ships with the OS. A macOS update can change codegen and kernel speed, so re-benchmark after
+    major updates.
+  - `objc2-metal` is 0.x, so expect API changes when upgrading.
+  - A prebuilt `.metallib` needs the full Xcode or the separate Metal toolchain, which is why the spike compiles at
+    runtime (as HIP uses hiprtc and CUDA uses NVRTC). That also avoids a toolchain version matrix.
+- **The OS floor**: about macOS 14 for MSL 3.1 (`bfloat`); macOS 15 if residency sets are required.
+
+**Test hardware.**
+
+- At least one Apple8 machine (M1 or M2, with no dynamic caching) and one Apple9+ machine (M3 or M4), because kernel
+  occupancy behaves differently on each.
+- Ideally 64 GB or more, to run the 35B models without memory pressure.
+- A CUDA or HIP box for the cross-backend parity tests and slot handoffs.
+- **CI**: upstream CI only builds ("run the tests before a pull request"), and GitHub's hosted macOS runners are VMs
+  with no usable GPU for this. A `macos-latest` build job is cheap; GPU tests stay manual, on the contributor's Macs, as
+  they do for every backend today.
+
+**Would upstream take it?** Plausibly, yes:
+
+- **It is on the roadmap.** `ROADMAP.md`, under Backends: "Apple Silicon: a Metal backend for M-series Macs with unified
+  memory".
+- **Precedent for a contributor-added backend.**
+  - HIP was added by an outside contributor (Hannes Klas, `a266046`, 2026-11-16: "ROCm backend for the same kernels").
+    Its doc still says "experimental, brought up on one card".
+  - That contributor wrote about 80 of the 136 HIP commits since; the original author wrote 27.
+  - Read this as: a backend is welcome, the person who brings it keeps maintaining it, and "experimental" with one
+    tested machine is an accepted starting state.
+- **Other contributor-friendly signals.** `THANKS.md` credits contributors' fixes, and the README invites pull requests.
+- **Their bars**:
+  - greedy output unchanged by default;
+  - agreement with llama.cpp in `tools/parity.py` before shipping;
+  - the cross-backend kernel tests, which argues for the contract-keeping mat-vec above, or an explicit Apple exemption
+    agreed up front.
+- **Practical advice.** Open an issue first that proposes the shape: native host backend, SPIRV-Cross kernels plus
+  hand-written hot paths, and Apple-only numerics behind an option. A small first PR could be the scaffold plus the
+  `memory.rs` fix for macOS. The MoltenVK portability changes on this branch are a natural earlier PR.
 
 ## Follow-ups to run later
 
@@ -394,6 +580,23 @@ What to compare against this Mac:
 - Whether `peak_mma_bf16` compiles and how fast it runs.
 - Dispatch overhead.
 - That KV parity is still 0 bytes.
+
+**M2 mat-vec variants** (the cheaper test; same checkout, after the build above, about 1 minute):
+
+```bash
+for m in 0 1 2; do STRATA_VK_GEMV_F=$m ./target/release/metal-bench --matvec | tee results-m2max-matvec-mode$m.txt; done
+```
+
+**M2 decode profile** (the deciding measurement, section 7). Run the MoltenVK server as in macos-moltenvk-results.md,
+one greedy request, and while it decodes:
+
+```bash
+sample $(pgrep -n rustingstrata) 10 -file decode-sample.txt
+xcrun xctrace record --template 'Metal System Trace' --attach $(pgrep -n rustingstrata) --time-limit 10s --output decode.trace
+```
+
+`xctrace` needs Xcode; without it, `sample` alone still splits CPU time (vkQueueSubmit/encode, mailbox polling,
+sampling) from waiting on the GPU.
 
 **M3 Max full-model baseline through MoltenVK** (only with the 16 GB VM stopped and ~25 GB free). Download the pinned
 files (sha256 `3ecae346a732f093669d01389afa4f2c3a2cf5cc0642a4fc58e4cc2733050967` and

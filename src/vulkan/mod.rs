@@ -66,6 +66,8 @@ const SPV: &[(&str, &[u8])] = &[
     ("gemmi_s2_16", include_bytes!("spv/gemmi_s2_16.spv")),
     ("gemv_f", include_bytes!("spv/gemv_f.spv")),
     ("gemv_q", include_bytes!("spv/gemv_q.spv")),
+    ("gemv_qf", include_bytes!("spv/gemv_qf.spv")),
+    ("gemv_q4k_g", include_bytes!("spv/gemv_q4k_g.spv")),
     ("hadamard", include_bytes!("spv/hadamard.spv")),
     ("hc_mix", include_bytes!("spv/hc_mix.spv")),
     ("hc_silu", include_bytes!("spv/hc_silu.spv")),
@@ -1223,6 +1225,13 @@ impl Vk {
     }
 }
 
+/// STRATA_VK_GEMV_F (spike): 1 = float-activation GEMV (`gemv_qf`) in `gemvq`; 2 = also ggml-metal's Q4_K mapping
+/// (`gemv_q4k_g`) for Q4_K. 0 or unset = the int8-activation `gemv_q`.
+fn gemv_mode() -> u32 {
+    static F: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *F.get_or_init(|| std::env::var("STRATA_VK_GEMV_F").ok().and_then(|v| v.parse().ok()).unwrap_or(0))
+}
+
 /// GEMV column count: a multiple of 32 and of the type's block (a partial last super-block is read by the lanes
 /// inside it). llama numerics take one x scale per 256 values, so they need whole super-blocks.
 fn gemv_cols(llama: u32, ty: GgmlType, cols: usize) -> anyhow::Result<u32> {
@@ -1552,6 +1561,13 @@ impl Backend for Vk {
             let wpb = if w.rows >= 4096 { 8 } else { 1 };
             let spec = [&spec[..], &[32 * wpb as u32]].concat();
             return self.run("gemv_f", &spec, [w.rows.div_ceil(wpb), 1, 1], &[&w.ptr, &x, &y, &(x_stride as u32), &(y_stride as u32), &nc, &(w.rows as u32), &w.scale]);
+        }
+        // Spike: STRATA_VK_GEMV_F=1|2 reads x as f32 (gemv_qf, gemv_q4k_g) instead of quantizing it to int8 (docs/metal-backend-feasibility.md).
+        if gemv_mode() == 2 && w.ty == GgmlType::Q4K && x != 0 && nt == 1 && w.cols % 256 == 0 {
+            return self.run("gemv_q4k_g", &spec, [w.rows.div_ceil(4), 1, 1], &[&w.ptr, &x, &y, &0u64, &0u64, &0u64, &(y_stride as u32), &(w.rows as u32), &0u32, &nc, &w.scale, &1.0f32]);
+        }
+        if gemv_mode() >= 1 && x != 0 && (nt == 1 || x_stride == w.cols) {
+            return self.run("gemv_qf", &spec, [w.rows.div_ceil(8), 1, 1], &[&w.ptr, &x, &y, &0u64, &0u64, &0u64, &(y_stride as u32), &(w.rows as u32), &0u32, &nc, &w.scale, &1.0f32]);
         }
         let xq = if xq != 0 { xq } else {
             ensure!(nt * w.cols * 9 / 8 <= XQ, "gemv: {nt} x {} inputs do not fit the quantized-x buffer", w.cols);

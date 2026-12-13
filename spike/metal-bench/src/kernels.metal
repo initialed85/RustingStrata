@@ -29,6 +29,7 @@ struct MvArgs {
     device const float * x;      // input rows
     device float       * y;      // output
     device const int   * ids;    // expert ids, or null for a dense matrix
+    device const uint  * tab;    // IQ3_S grid (512 words), for mv_iq3s
     ulong w_expert_stride;       // bytes between experts
     uint  rows;
     uint  cols;
@@ -360,5 +361,142 @@ kernel void kv_put_q8q4(constant KvArgs & a [[buffer(0)]], uint e [[thread_posit
         device uchar * r = a.v4 + e / hd * (hd / 2 + hd / 16);
         if ((w & 1u) == 0u) r[w / 2] = uchar(pair);
         if ((w & 31u) == 0u) *(device ushort *)(r + hd / 2 + 2 * (w / 32)) = ushort(f2h(d));
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// More mat-vecs for the types this model decodes with (ggml-metal mul_mv.metal kernel_mul_mv_{iq3_s,iq4_xs,q8_0}
+// _f32_impl, adapted: dense rows, MvArgs pointers; q8_0 splits K inside one simdgroup instead of across four).
+
+typedef struct { half d; uchar qs[QK_K / 4]; uchar qh[QK_K / 32]; uchar signs[QK_K / 8]; uchar scales[QK_K / 64]; } block_iq3_s;
+typedef struct { half d; ushort scales_h; uchar scales_l[QK_K / 64]; uchar qs[QK_K / 2]; } block_iq4_xs;
+typedef struct { half d; char qs[32]; } block_q8_0;
+static_assert(sizeof(block_iq3_s) == 110, "iq3_s");
+static_assert(sizeof(block_iq4_xs) == 136, "iq4_xs");
+static_assert(sizeof(block_q8_0) == 34, "q8_0");
+
+constant uchar kmask_iq2xs[8] = {1, 2, 4, 8, 16, 32, 64, 128};
+constant float kvalues_iq4nl_f[16] = {-127.f, -104.f, -83.f, -65.f, -49.f, -35.f, -22.f, -10.f, 1.f, 13.f, 25.f, 38.f, 53.f, 69.f, 89.f, 113.f};
+
+// 4 rows a simdgroup, 2 simdgroups (8 rows a threadgroup of 64). Grid: rows / 8.
+kernel void mv_iq3s(constant MvArgs & a [[buffer(0)]], uint3 tgpig [[threadgroup_position_in_grid]],
+                    ushort tiisg [[thread_index_in_simdgroup]], ushort sgitg [[simdgroup_index_in_threadgroup]]) {
+    constexpr short NR = 4, NS = 2;
+    threadgroup uint svalues[512];
+    for (int i = 0; i < 8; ++i) svalues[(32 * sgitg + tiisg) * 8 + i] = a.tab[(32 * sgitg + tiisg) * 8 + i];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const int nb = a.cols / QK_K, nb32 = nb * (QK_K / 32);
+    const uint nb01 = nb * sizeof(block_iq3_s);
+    const int first_row = (tgpig.x * NS + sgitg) * NR;
+    device const block_iq3_s * x = (device const block_iq3_s *)(a.w + (ulong)first_row * nb01);
+    const short ix = tiisg;
+    float yl[32];
+    float sumf[NR] = {0.f};
+    device const float * y4 = a.x + 32 * ix;
+    for (int ib32 = ix; ib32 < nb32; ib32 += 32) {
+        for (short i = 0; i < 32; ++i) yl[i] = y4[i];
+        const int ibl = ib32 / (QK_K / 32), ib = ib32 % (QK_K / 32);
+        device const block_iq3_s * xr = x + ibl;
+        device const uchar * qs = xr->qs + 8 * ib;
+        device const uchar * qh = xr->qh + ib;
+        device const uchar * sc = xr->scales + (ib / 2);
+        device const uchar * signs = xr->signs + 4 * ib;
+        device const half * dh = &xr->d;
+        for (short row = 0; row < NR; row++) {
+            const float d = (float)dh[0] * (1 + 2 * ((sc[0] >> 4 * (ib % 2)) & 0xf));
+            float2 sum = {0};
+            for (short l = 0; l < 4; ++l) {
+                const threadgroup uint * t1 = qh[0] & kmask_iq2xs[2 * l + 0] ? svalues + 256 : svalues;
+                const threadgroup uint * t2 = qh[0] & kmask_iq2xs[2 * l + 1] ? svalues + 256 : svalues;
+                const threadgroup uchar * g1 = (const threadgroup uchar *)(t1 + qs[2 * l + 0]);
+                const threadgroup uchar * g2 = (const threadgroup uchar *)(t2 + qs[2 * l + 1]);
+                for (short j = 0; j < 4; ++j) {
+                    sum[0] += yl[8 * l + j + 0] * g1[j] * select(1, -1, signs[l] & kmask_iq2xs[j + 0]);
+                    sum[1] += yl[8 * l + j + 4] * g2[j] * select(1, -1, signs[l] & kmask_iq2xs[j + 4]);
+                }
+            }
+            sumf[row] += d * (sum[0] + sum[1]);
+            dh += nb01 / 2; qs += nb01; qh += nb01; sc += nb01; signs += nb01;
+        }
+        y4 += 32 * 32;
+    }
+    for (short row = 0; row < NR && first_row + row < (int)a.rows; ++row) {
+        const float s = simd_sum(sumf[row]);
+        if (tiisg == 0) a.y[first_row + row] = s;
+    }
+}
+
+// 2 rows a simdgroup, 2 simdgroups. Grid: rows / 4.
+kernel void mv_iq4xs(constant MvArgs & a [[buffer(0)]], uint3 tgpig [[threadgroup_position_in_grid]],
+                     ushort tiisg [[thread_index_in_simdgroup]], ushort sgitg [[simdgroup_index_in_threadgroup]]) {
+    constexpr short NR = 2, NS = 2;
+    threadgroup float shmem_f32[2][32];
+    shmem_f32[sgitg][tiisg] = kvalues_iq4nl_f[tiisg % 16];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup float * kv = shmem_f32[sgitg];
+
+    const int nb = a.cols / QK_K;
+    const int first_row = (tgpig.x * NS + sgitg) * NR;
+    device const block_iq4_xs * x = (device const block_iq4_xs *)(a.w + (ulong)first_row * nb * sizeof(block_iq4_xs));
+    const short ix = tiisg / 16, it = tiisg % 16, ib = it / 2, il = it % 2;
+    float4 yl[4];
+    float sumf[NR] = {0.f};
+    device const float * yb = a.x + ix * QK_K + ib * 32 + il * 8;
+    uint aux32[2];
+    thread const uchar * q8 = (thread const uchar *)aux32;
+    float4 qf1, qf2;
+    for (int ibl = ix; ibl < nb; ibl += 2) {
+        device const float4 * y4 = (device const float4 *)yb;
+        yl[0] = y4[0]; yl[1] = y4[4]; yl[2] = y4[1]; yl[3] = y4[5];
+        for (short row = 0; row < NR; ++row) {
+            device const block_iq4_xs & xb = x[row * nb + ibl];
+            device const uint * q4 = (device const uint *)(xb.qs + 16 * ib + 8 * il);
+            float4 acc1 = {0.f}, acc2 = {0.f};
+            aux32[0] = (q4[0]) & 0x0f0f0f0f; aux32[1] = (q4[0] >> 4) & 0x0f0f0f0f;
+            qf1 = {kv[q8[0]], kv[q8[1]], kv[q8[2]], kv[q8[3]]};
+            qf2 = {kv[q8[4]], kv[q8[5]], kv[q8[6]], kv[q8[7]]};
+            acc1 += yl[0] * qf1; acc2 += yl[1] * qf2;
+            aux32[0] = (q4[1]) & 0x0f0f0f0f; aux32[1] = (q4[1] >> 4) & 0x0f0f0f0f;
+            qf1 = {kv[q8[0]], kv[q8[1]], kv[q8[2]], kv[q8[3]]};
+            qf2 = {kv[q8[4]], kv[q8[5]], kv[q8[6]], kv[q8[7]]};
+            acc1 += yl[2] * qf1; acc2 += yl[3] * qf2;
+            acc1 += acc2;
+            const int ls = (((xb.scales_l[ib / 2] >> 4 * (ib % 2)) & 0xf) | (((xb.scales_h >> 2 * ib) & 3) << 4)) - 32;
+            sumf[row] += (float)xb.d * ls * (acc1[0] + acc1[1] + acc1[2] + acc1[3]);
+        }
+        yb += 2 * QK_K;
+    }
+    for (short row = 0; row < NR && first_row + row < (int)a.rows; ++row) {
+        const float s = simd_sum(sumf[row]);
+        if (tiisg == 0) a.y[first_row + row] = s;
+    }
+}
+
+// 4 rows a simdgroup, 2 simdgroups; 4 lanes a 32-value block, 8 blocks per step. Grid: rows / 8.
+kernel void mv_q8_0(constant MvArgs & a [[buffer(0)]], uint3 tgpig [[threadgroup_position_in_grid]],
+                    ushort tiisg [[thread_index_in_simdgroup]], ushort sgitg [[simdgroup_index_in_threadgroup]]) {
+    constexpr short NR = 4, NS = 2, NQ = 8;
+    const int nb = a.cols / 32;
+    const int first_row = (tgpig.x * NS + sgitg) * NR;
+    device const block_q8_0 * x = (device const block_q8_0 *)(a.w + (ulong)first_row * nb * sizeof(block_q8_0));
+    const short ix = tiisg / 4, il = tiisg % 4;
+    float yl[NQ];
+    float sumf[NR] = {0.f};
+    device const float * yb = a.x + ix * 32 + il * NQ;
+    for (int ib = ix; ib < nb; ib += 8) {
+        for (short i = 0; i < NQ; ++i) yl[i] = yb[i];
+        for (short row = 0; row < NR; row++) {
+            device const block_q8_0 & b = x[row * nb + ib];
+            device const char * qs = b.qs + il * NQ;
+            float sumq = 0.f;
+            for (short i = 0; i < NQ; ++i) sumq += qs[i] * yl[i];
+            sumf[row] += sumq * (float)b.d;
+        }
+        yb += 8 * 32;
+    }
+    for (short row = 0; row < NR && first_row + row < (int)a.rows; ++row) {
+        const float s = simd_sum(sumf[row]);
+        if (tiisg == 0) a.y[first_row + row] = s;
     }
 }

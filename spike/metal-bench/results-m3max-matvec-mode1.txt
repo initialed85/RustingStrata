@@ -1,0 +1,25 @@
+  MSL runtime compile (MTLMathMode(0)): 1 ms
+  MSL runtime compile (MTLMathMode(2)): 0 ms
+== Decode mat-vec per type (streaming-read peak 290 GB/s; Vulkan path: gemv_qf (f32 x))
+  IQ3_S experts gate/up (blk.0 ffn_gate_exps): 131072x2048 IQ3_S (110 MiB)
+    Metal mv_iq3s: 249 GB/s (86% of peak), rel err 2.6e-7
+    Vulkan gemv_qf (f32 x): 81 GB/s (28% of peak), rel err 2.8e-7; Metal is 3.1x
+  IQ4_XS experts gate/up (ffn_gate_exps): 131072x2048 IQ4_XS (136 MiB)
+    Metal mv_iq4xs: 294 GB/s (101% of peak), rel err 3.1e-7
+    Vulkan gemv_qf (f32 x): 104 GB/s (36% of peak), rel err 2.6e-7; Metal is 2.8x
+  Q4_K experts down (ffn_down_exps): 524288x512 Q4_K (144 MiB)
+    Metal mv_q4k: 253 GB/s (87% of peak), rel err 2.9e-7
+    Vulkan gemv_qf (f32 x): 71 GB/s (25% of peak), rel err 4.3e-7; Metal is 3.6x
+  Q4_K, 2048 columns (blk.40 ffn_gate_exps): 131072x2048 Q4_K (144 MiB)
+    Metal mv_q4k: 304 GB/s (105% of peak), rel err 3.4e-7
+    Vulkan gemv_qf (f32 x): 83 GB/s (29% of peak), rel err 3.3e-7; Metal is 3.6x
+  Q8_0 dense (4 x attn_qkv_gate): 49152x2048 Q8_0 (102 MiB)
+    Metal mv_q8_0: 306 GB/s (105% of peak), rel err 2.5e-7
+    Vulkan gemv_qf (f32 x): 219 GB/s (75% of peak), rel err 2.4e-7; Metal is 1.4x
+  Q6_K output (first 65536 rows of output.weight; no Metal kernel in the spike): 65536x2048 Q6_K (105 MiB)
+    Metal: not ported in the spike
+    Vulkan gemv_qf (f32 x): 122 GB/s (42% of peak), rel err 3.0e-7
+  F32 router (41 x ffn_gate_inp stacked): 10496x2048 F32 (82 MiB)
+    Metal: not ported in the spike
+    Vulkan gemv_qf (f32 x): 288 GB/s (99% of peak), rel err 4.0e-7
+  Vulkan: 1700 tiny gemv calls (1 dispatches each) + sync: 7.65 ms, 4.50 us a dispatch
