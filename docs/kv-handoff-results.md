@@ -87,6 +87,44 @@ so (`trimmed`, `note` in the answer). Two things to know, both covered by `chat:
 
 The demo checks the token level end to end: the warm request's `cached_tokens` equals the parked token count.
 
+### Histories with images (branch `kv-handoff-images`)
+
+`/v1/state/prefill` takes a chat request whose messages hold images (a Pi session with screenshots). It expands them as
+`/v1/chat/completions` does (`build_image_prompt`, the projector's grid per image), encodes the images in the parked
+prefix (the answer has `images` and `timings.encode_ms`) and prefills through `prefill_image_with`, the image chat path,
+with `keep` at the prefix. The parked state's ids are the image prompt's cache keys (`Prompt::cache_keys`: each image's
+first row carries a hash of its source), so the chat request that continues the history with the same images starts
+from it. Two things changed for that to hold across servers:
+
+- **Image keys no longer depend on the machine.** They hashed the projector's path with `DefaultHasher`; the boxes
+  keep the same `mmproj-F16.gguf` in different places (and build with different Rust versions), so an imported state
+  never matched. A key is now FNV-1a of the projector's weights fingerprint (as the state header fingerprints the
+  model) and the image source (the data URL). The state format stays 2: a file whose keys another build computed
+  differently can only miss, never match the wrong image.
+- **A state parked with the draft head aside** (an image prompt sets MTP aside, so on the Mac its state has no head
+  buffers) is written under a header without the head's roles even after the head is back (`header_for`); the
+  importer zeroes them where the model has a head, as for a Linux file. The prompt cache file holds the newest states
+  of one shape, so an image state beside head states no longer makes the file unreadable.
+
+M-RoPE positions are not stored: they follow from the ids and the grids, and each text run's RoPE offset is set from
+the request's own positions after the parked rows are restored.
+
+Measured on the Mac (4c88c1d, synthetic history: system, a ~1,000-token summary with a 1280x800 screenshot, an
+acknowledgement; `reasoning_effort` off):
+
+| | |
+|---|---:|
+| Parked prefix | 2,012 tokens, of them 1,000 image rows (40x25) |
+| Encode the screenshot (mmproj F16, MoltenVK) | 5.9 s (4.6 s in a second process) |
+| Prefill and park (`--mtp 1`) | 13.4 s; state file 82.4 MB, no MTP buffers |
+| Import into a `--parallel 4 --mtp 0` instance (the Linux settings) | 42 ms |
+| Continuation there (same image, one more user turn) | 2,012 of 2,036 tokens cached; same reply as on the source |
+| Continuation on the source itself | 2,012 of 2,036 cached, TTFT 0.69 s |
+
+Under `--parallel` the continuation still encodes the image once (the slot runner does not ask the parked states which
+image rows it holds, so `encode_images_for` only skips images already in its own image cache): 4.6 s on the Mac, and
+the first continuation's `prompt_ms` includes it.
+
 ### Memory and eviction
 
 Imported and prefilled states are ordinary parked states under `--cache-ram` (Linux 32 GB, Mac 8 GB):
