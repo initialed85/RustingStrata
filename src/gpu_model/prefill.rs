@@ -1766,17 +1766,29 @@ mod tests {
     use crate::gguf::Gguf;
     use crate::model::Model;
     use crate::quant::GgmlType;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
     struct StubBackend {
         next_addr: AtomicU64,
         /// V words per K word: 1 like `--kv q8`, 2 for a V half K's size like `--k q8 --v q4`.
         v_div: usize,
+        /// The widest GEMM input seen and the GEMM scratch the load reserved, when a test asks (`with_tally`).
+        tally: Option<std::sync::Arc<GemmTally>>,
     }
+
+    #[derive(Default)]
+    struct GemmTally { widest: AtomicUsize, reserved: AtomicUsize }
 
     impl StubBackend {
         fn new() -> Box<dyn Backend> {
-            Box::new(StubBackend { next_addr: AtomicU64::new(0x1000), v_div: 1 })
+            Box::new(StubBackend { next_addr: AtomicU64::new(0x1000), v_div: 1, tally: None })
+        }
+        fn with_tally(t: &std::sync::Arc<GemmTally>) -> Box<dyn Backend> {
+            Box::new(StubBackend { next_addr: AtomicU64::new(0x1000), v_div: 1, tally: Some(t.clone()) })
+        }
+        /// `q8_x`'s bytes for `n` rows of `cols` columns.
+        fn note_gemm(&self, n: usize, cols: usize) {
+            if let Some(t) = &self.tally { t.widest.fetch_max((n * cols * 11).div_ceil(8), Ordering::Relaxed); }
         }
     }
 
@@ -1810,11 +1822,20 @@ mod tests {
         fn kv_rows(&self) -> bool { true }
         fn rms_norm_rope_qk_rows(&self, _q: u64, _qs: usize, _qw: u64, _qo: u64, _nh: usize, _k: u64, _kw: u64, _ko: u64, _nkv: usize, _hd: usize, _eps: f32, _nr: usize, _step: u64, _base: f32, _v: u64, _kvt: u64, _nt: usize) -> anyhow::Result<()> { Ok(()) }
         fn attn_rows(&self, _q: u64, _qg: u64, _out: u64, _part: u64, _step: u64, _nh: usize, _nkv: usize, _hd: usize, _scale: f32, _nt: usize, _sink: u64, _win: usize, _kvt: u64, _splits: usize) -> anyhow::Result<()> { Ok(()) }
-        fn gemm(&self, _ty: GgmlType, _r: usize, _c: usize, _t: u64, _nt: usize, _x: u64, _xs: usize, _nx: usize, _xr: u64, _y: u64, _ys: usize, _act: i32) -> anyhow::Result<()> { Ok(()) }
-        fn int8_gemm(&self, _ty: GgmlType) -> bool { false }
-        fn gemm_dense(&self, _w: &GpuTensor, n: usize, _x: u64, _xs: usize, _y: u64, _ys: usize, _act: i32) -> anyhow::Result<()> {
-            anyhow::ensure!(n > 0, "launch gemm_dense: zero rows");
+        fn gemm(&self, _ty: GgmlType, _r: usize, c: usize, _t: u64, _nt: usize, _x: u64, _xs: usize, nx: usize, _xr: u64, _y: u64, _ys: usize, _act: i32) -> anyhow::Result<()> {
+            self.note_gemm(nx, c);
             Ok(())
+        }
+        fn int8_gemm(&self, _ty: GgmlType) -> bool { false }
+        fn gemm_dense(&self, w: &GpuTensor, n: usize, _x: u64, _xs: usize, _y: u64, _ys: usize, _act: i32) -> anyhow::Result<()> {
+            anyhow::ensure!(n > 0, "launch gemm_dense: zero rows");
+            self.note_gemm(n, w.cols);
+            Ok(())
+        }
+        fn reserve_gemm_x(&self, bytes: usize) -> anyhow::Result<usize> {
+            let Some(t) = &self.tally else { return Ok(0) };
+            t.reserved.fetch_max(bytes, Ordering::Relaxed);
+            Ok(bytes)
         }
         fn gemv(&self, _w: &GpuTensor, _x: u64, _y: u64) -> anyhow::Result<()> { Ok(()) }
         fn gemvn(&self, _w: &GpuTensor, _x: u64, _xs: usize, _y: u64, _ys: usize, _nt: usize) -> anyhow::Result<()> { Ok(()) }
@@ -1944,7 +1965,7 @@ mod tests {
     /// V's narrower cache ("dtod: 37886880 bytes out of range" at 69,645 of 131,072 positions).
     #[test]
     fn stage_kv_counts_v_in_v_words() {
-        let g = StubBackend { next_addr: AtomicU64::new(0x1000), v_div: 2 };
+        let g = StubBackend { next_addr: AtomicU64::new(0x1000), v_div: 2, tally: None };
         let (ctx, hd) = (1024, 8);
         let (kc, vc) = (g.alloc(g.kv_words(ctx, hd) * 2).unwrap(), g.alloc(g.kv_words_v(ctx, hd) * 2).unwrap());
         let (sk, sv) = (g.alloc(kc.len()).unwrap(), g.alloc(kc.len()).unwrap());
@@ -2099,6 +2120,31 @@ mod tests {
         let path = std::env::temp_dir().join(format!("strata_prefill_mtp_{}_{}.gguf", tag, std::process::id()));
         std::fs::write(&path, &gg).unwrap();
         TempFile(path)
+    }
+
+    /// A hyper-connection model's widest GEMM input is its `hc_n x n_embd` residual streams, wider than any dimension
+    /// the config names (Qwen4-35B-A3B: 8192 columns against 4096). Under the `--vram-margin` floor the load holds
+    /// the GEMM scratch for it before it sizes the expert slots, so a prompt's chunks never grow it into the margin.
+    #[test]
+    fn load_reserves_gemm_scratch_for_the_widest_prefill_input() {
+        let path = write_tiny_mtp_gguf("gemm_x", 4);
+        let gg = Gguf::open(&path.0).unwrap();
+        let m = Model::load(&gg).unwrap();
+        let c = &m.cfg;
+        let chunk = 8;
+        let named = [c.n_embd, c.n_head * c.head_dim, c.n_ff, c.n_ff_exp, c.n_ff_shexp, c.ssm_d_inner].into_iter().max().unwrap();
+        assert_eq!(c.hc_n * c.n_embd, 4 * named, "the hc streams are the widest input");
+
+        let tally = std::sync::Arc::new(GemmTally::default());
+        let mut gm = GpuModel::load(&m, StubBackend::with_tally(&tally), 64, chunk, 0, 0).unwrap();
+        let reserved = tally.reserved.load(Ordering::Relaxed);
+        assert_eq!(reserved, crate::gpu_model::gemm_x_bytes(&m, chunk));
+        assert!(reserved >= (chunk * c.hc_n * c.n_embd * 11).div_ceil(8));
+        gm.short = 1;
+        gm.prefill(&(1..=20).collect::<Vec<u32>>()).unwrap();
+        let widest = tally.widest.load(Ordering::Relaxed);
+        assert!(widest > (chunk * named * 11).div_ceil(8), "a chunk reads wider rows than the config names ({widest} B)");
+        assert!(widest <= reserved, "a prefill GEMM needed {widest} B of int8 scratch, the load reserved {reserved} B");
     }
 
     #[test]

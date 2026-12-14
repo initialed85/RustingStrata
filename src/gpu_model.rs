@@ -15,11 +15,23 @@ pub fn step_rows_max() -> usize {
 const LAZY_FIXED: usize = 32 << 20;
 
 /// VRAM the expert slots leave beyond `--vram-margin` for scratch the backend allocates lazily after them: the fixed
-/// slots plus the int8 activation buffer of `q8_x`, which holds `rows x cols x 11/8` bytes for the widest GEMM input
-/// (a Qwen4-35B-A3B part reaches 8192 columns: 44 MiB at a 4096-token chunk), and as much again for the MoE gate's copy.
-fn lazy_scratch(c: &crate::config::ModelConfig, chunk_rows: usize) -> usize {
-    let cols = [c.n_embd, c.n_head * c.head_dim, c.n_ff, c.n_ff_exp, c.n_ff_shexp, c.ssm_d_inner].into_iter().max().unwrap_or(0);
-    LAZY_FIXED + (chunk_rows * cols * 11).div_ceil(8) * 2
+/// slots plus the int8 activation buffer of `q8_x` (`gemm_x_bytes`), and as much again for the MoE gate's copy.
+fn lazy_scratch(m: &Model, chunk_rows: usize) -> usize {
+    LAZY_FIXED + gemm_x_bytes(m, chunk_rows) * 2
+}
+
+/// The int8 copy `q8_x` makes of the widest GEMM input a prefill chunk of `rows` tokens gives: `rows x cols x 11/8`
+/// bytes for a dense matrix, or the expert down matrices' `n_ff_exp` columns over the chunk's routed rows. The columns
+/// come from the weights as well as the config: Qwen4-35B-A3B's hyper-connections read the `hc_n x n_embd` residual
+/// streams through 8192-column matrices (`hc_*_down_inject`), twice the widest dimension the config names, so the
+/// buffer reached 22 MiB at a 2048-token chunk against the 11 the reserve was sized for.
+fn gemm_x_bytes(m: &Model, rows: usize) -> usize {
+    let c = &m.cfg;
+    let named = [c.n_embd, c.hc_n * c.n_embd, c.n_head * c.head_dim, c.n_ff, c.n_ff_exp, c.n_ff_shexp, c.ssm_d_inner];
+    let weights = m.w.g.tensors.values().filter(|t| t.dims.len() == 2 && !cpu_only(&t.name)).map(|t| t.dims[0] as usize);
+    let cols = named.into_iter().chain(weights).max().unwrap_or(0);
+    let widest = (rows * cols).max(rows * c.n_expert_used * c.n_ff_exp);
+    (widest * 11).div_ceil(8)
 }
 
 /// Positions a slot's attention KV starts with when it grows on demand (`GpuModel::kv_need`).
@@ -1629,6 +1641,16 @@ impl<'a> GpuModel<'a> {
             },
             _ => None,
         };
+        // Under the floor, the backend's int8 copy of a GEMM input is made at its widest now, before the expert slots
+        // take what is left: a prompt's GEMMs then never grow it into the margin, which the slots filled to the byte
+        // (a cold 2048-token chunk of Qwen4-35B-A3B asked for 22 MiB with 50 free at --vram-margin 64, every time).
+        let pf_chunk = pf.as_ref().map_or(0, |p| p.chunk);
+        let gemm_x = if floor_on && arena_cache.is_none() && c.is_moe() && pf_chunk > 0 {
+            gpu.reserve_gemm_x(gemm_x_bytes(m, pf_chunk)).unwrap_or_else(|e| {
+                crate::say!("GEMM scratch: {e:#}; it grows with the first long prompt instead");
+                0
+            })
+        } else { 0 };
         let (free1, _) = gpu.mem_info()?;
         // Past the budget the driver spills buffers to system memory: RADV then runs a long prefill slowly enough to
         // hit amdgpu's job timeout and lose the device. The check now holds the whole margin, as the backend's `alloc`
@@ -1656,7 +1678,8 @@ impl<'a> GpuModel<'a> {
                 // leaving rounding slack). `after_pools` counts the ones that are known; the backend also grows some
                 // scratch lazily after the slots (the int8 activation buffer of `q8_x`, which `lazy_scratch` sizes from the chunk
                 // and the widest GEMM input), and the floor refuses it when the slots took free minus margin to the byte.
-                None => free1.saturating_sub(vram_margin + if floor_on { lazy_scratch(c, pf.as_ref().map_or(0, |p| p.chunk)) } else { 0 }).saturating_sub(after_pools(&*gpu, m)),
+                // What `reserve_gemm_x` holds already is in `free1`.
+                None => free1.saturating_sub(vram_margin + if floor_on { lazy_scratch(m, pf_chunk).saturating_sub(gemm_x) } else { 0 }).saturating_sub(after_pools(&*gpu, m)),
             };
             Some(ExpertCache::new(m, &*gpu, budget, vram_margin, range.start..range.end + (mtp && c.eagle3.is_none()) as usize)?)
         } else { None };

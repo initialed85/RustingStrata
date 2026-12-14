@@ -207,6 +207,10 @@ pub trait Backend: Send {
     /// fails as out of memory, so the caller's fallback runs instead of the desktop losing its framebuffer. 0, the
     /// default, sets no floor. Backends that do not check it ignore it.
     fn set_vram_margin(&self, _bytes: usize) {}
+    /// Make the int8 copy of a GEMM input (`q8_x`'s buffer) hold at least `bytes` now, so that no later GEMM has to
+    /// grow it under the `--vram-margin` floor: the load calls it before it sizes the expert slots. Returns the bytes
+    /// held; 0 on a backend that keeps no such buffer or grows it on its own terms.
+    fn reserve_gemm_x(&self, _bytes: usize) -> anyhow::Result<usize> { Ok(0) }
     /// Zeroed buffer of `bytes` in host RAM the device reads over PCIe (CUDA: mapped pinned memory). Backends
     /// without it fall back to device memory.
     fn alloc_host(&self, bytes: usize) -> anyhow::Result<Buf> { self.alloc(bytes) }

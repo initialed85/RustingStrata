@@ -1207,6 +1207,19 @@ impl Backend for Gpu {
 
     fn set_vram_margin(&self, bytes: usize) { self.margin.store(bytes, std::sync::atomic::Ordering::Relaxed) }
 
+    /// Grow `q8` (see `q8_x`) to `bytes` now. Only the int8 GEMM path uses it, so without WMMA there is nothing to hold.
+    fn reserve_gemm_x(&self, bytes: usize) -> anyhow::Result<usize> {
+        if !self.wmma_gemm() { return Ok(0) }
+        self.use_dev();
+        let mut q8 = self.q8.lock().unwrap();
+        if q8.0.len() < bytes {
+            self.check_floor(bytes)?;
+            q8.0 = alloc_raw(&self.hip, Some(&self.freed), bytes)?;
+            q8.1 = None;
+        }
+        Ok(q8.0.len())
+    }
+
     /// `STRATA_KV_HOST` on HIP: the K/V cache in anonymous host memory, pinned and mapped into the device address
     /// space, so the GPU kernels read it over PCIe and the VRAM it would take is free for experts. Mirrors CUDA's
     /// `alloc_host`; the mapping outlives every use as the `Buf` owner, which unregisters it before it is unmapped.
