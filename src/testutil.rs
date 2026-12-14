@@ -5,7 +5,13 @@ use std::path::Path;
 
 /// Write a tiny dense qwen3 (1 block, 64 wide, 1 head, vocab 8) to `path`: the smallest model that loads through
 /// `Model::load` and runs on a GPU backend. `seed_off` varies the weights, so two such files differ.
-pub(crate) fn make_qwen3(path: &Path, seed_off: usize) {
+pub(crate) fn make_qwen3(path: &Path, seed_off: usize) { make_qwen3_with(path, seed_off, false) }
+
+/// `make_qwen3` with M-RoPE sections (`rope.dimension_sections`, as a Qwen3-VL text model has), so image rows go
+/// through the GPU forward with their `[t, y, x]` positions.
+pub(crate) fn make_qwen3_vl(path: &Path) { make_qwen3_with(path, 0, true) }
+
+fn make_qwen3_with(path: &Path, seed_off: usize, mrope: bool) {
     let mut kvs = Vec::new();
     let w_s = |b: &mut Vec<u8>, s: &str| { b.extend((s.len() as u64).to_le_bytes()); b.extend(s.as_bytes()); };
     let w_kv = |b: &mut Vec<u8>, k: &str, t: u32, p: &[u8]| { w_s(b, k); b.extend(t.to_le_bytes()); b.extend(p); };
@@ -18,6 +24,14 @@ pub(crate) fn make_qwen3(path: &Path, seed_off: usize) {
     w_kv(&mut kvs, "qwen3.attention.head_count_kv", 4, &1u32.to_le_bytes());
     w_kv(&mut kvs, "qwen3.attention.key_length", 4, &64u32.to_le_bytes());
     w_kv(&mut kvs, "qwen3.attention.layer_norm_rms_epsilon", 6, &1e-6f32.to_le_bytes());
+    if mrope {
+        // An array (9) of four u32 (4): half of the 64 rotated dims, split as Qwen3-VL splits its 128.
+        let mut a = Vec::new();
+        a.extend(4u32.to_le_bytes());
+        a.extend(4u64.to_le_bytes());
+        for v in [12u32, 10, 10, 0] { a.extend(v.to_le_bytes()); }
+        w_kv(&mut kvs, "qwen3.rope.dimension_sections", 9, &a);
+    }
 
     let mut hdr = Vec::new();
     let mut body = Vec::new();
@@ -54,7 +68,7 @@ pub(crate) fn make_qwen3(path: &Path, seed_off: usize) {
     gg.extend(b"GGUF");
     gg.extend(3u32.to_le_bytes());
     gg.extend(14u64.to_le_bytes());
-    gg.extend(8u64.to_le_bytes());
+    gg.extend((8 + mrope as u64).to_le_bytes());
     gg.extend(kvs);
     gg.extend(hdr);
     while gg.len() % 32 != 0 { gg.push(0); }

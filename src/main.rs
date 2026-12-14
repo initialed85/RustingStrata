@@ -1352,11 +1352,34 @@ impl ImageCache {
 static IMAGE_CACHE: std::sync::Mutex<ImageCache> = std::sync::Mutex::new(ImageCache::with_max_bytes(IMAGE_CACHE_MAX_BYTES));
 static GRID_CACHE: std::sync::Mutex<std::collections::VecDeque<(u64, (usize, usize))>> = std::sync::Mutex::new(std::collections::VecDeque::new());
 
+/// The projector at `mmproj`, as image keys name it: its weights fingerprint (`state_file::weights_fingerprint`),
+/// which is the same for the same file wherever it lives, so that two servers with one projector key an image alike
+/// and a state parked on one with images in it (`/v1/state`) is reused on the other. Computed once per file (path,
+/// size and modification time); the path itself when the file cannot be read as a GGUF (the projector then fails
+/// to load anyway).
+fn mmproj_id(mmproj: &Path) -> String {
+    type Ids = Vec<(PathBuf, u64, Option<SystemTime>, String)>;
+    static IDS: std::sync::Mutex<Ids> = std::sync::Mutex::new(Vec::new());
+    let meta = std::fs::metadata(mmproj).ok();
+    let (len, mtime) = (meta.as_ref().map_or(0, |m| m.len()), meta.as_ref().and_then(|m| m.modified().ok()));
+    let mut ids = IDS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(e) = ids.iter().find(|e| e.0 == mmproj && e.1 == len && e.2 == mtime) { return e.3.clone(); }
+    let id = Gguf::open(mmproj).map(|g| rusting_strata::gpu_model::state_file::weights_fingerprint(&g))
+        .unwrap_or_else(|_| mmproj.display().to_string());
+    ids.retain(|e| e.0 != mmproj);
+    ids.push((mmproj.to_path_buf(), len, mtime, id.clone()));
+    id
+}
+
+/// An image's cache key: its source (the data URL, URL or path the request gave) and the projector (`mmproj_id`),
+/// hashed with a hash that is the same on every machine and Rust version (FNV-1a), so the keys in a state file
+/// (`Prompt::cache_keys`) mean the same image on the server that imports it.
 fn image_key(mmproj: &Path, src: &str) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    (mmproj, src).hash(&mut h);
-    h.finish()
+    let mut h = rusting_strata::gpu_model::state_file::Fnv::default();
+    h.bytes(mmproj_id(mmproj).as_bytes());
+    h.bytes(&[0]);
+    h.bytes(src.as_bytes());
+    h.0
 }
 
 fn cache_grid(key: u64, grid: (usize, usize)) {
@@ -5155,14 +5178,20 @@ enum Job {
 
 /// What a `/v1/state/*` request asks of the model.
 enum StateOp {
-    /// Prefill `ids` (and `next` past them) and park the state after `ids` (`GpuModel::prefill_park_with`).
-    Prefill { ids: Vec<u32>, next: u32 },
+    /// Prefill `ids` (and `next` past them) and park the state after `ids` (`GpuModel::prefill_park_with`). With
+    /// `image`, `ids` are the image prompt's cache keys and the prompt goes in as an image chat request's does
+    /// (`GpuModel::prefill_image_park_with`).
+    Prefill { ids: Vec<u32>, next: u32, image: Option<ImagePark> },
     List,
     /// Write parked state `id` to `path`.
     Export { id: String, path: PathBuf },
     /// Park the state in a state file's bytes.
     Import { data: Vec<u8> },
 }
+
+/// An image history for `StateOp::Prefill`: the prefix and one token past it (`vision::Prompt::truncate`), with the
+/// embeddings and source hashes of the images in it.
+struct ImagePark { p: vision::Prompt, embs: Vec<Vec<Vec<f32>>>, hashes: Vec<u64> }
 
 /// Run a `/v1/state/*` request on the model (in its current slot, for a prefill) for the key `owner`; a key that is
 /// not `admin` sees only its own states.
@@ -5173,8 +5202,11 @@ fn state_action(g: &mut GpuModel, op: StateOp, owner: u64, admin: bool, between:
     let mine = (!admin).then_some(owner);
     let mb = |b: usize| b as f64 / 1048576.0;
     Ok(match op {
-        StateOp::Prefill { ids, next } => {
-            let (reused, bytes) = g.prefill_park_with(&ids, next, owner, between)?;
+        StateOp::Prefill { ids, next, image } => {
+            let (reused, bytes) = match &image {
+                None => g.prefill_park_with(&ids, next, owner, between)?,
+                Some(im) => g.prefill_image_park_with(&im.p, &im.embs, &im.hashes, owner, between)?,
+            };
             let id = state_id(&ids);
             say!("state {id}: {} tokens prefilled ({reused} reused) in {:.0} ms, parked ({:.1} MB)", ids.len(), ms(), mb(bytes));
             json!({"id": id, "tokens": ids.len(), "reused": reused, "bytes": bytes, "timings": {"prefill_ms": ms()}})
@@ -5232,26 +5264,51 @@ impl TempState {
 
 impl Drop for TempState { fn drop(&mut self) { let _ = std::fs::remove_file(&self.0); } }
 
+/// The images of a history `/v1/state/prefill` parks (`state_prefix`): every image of the request, as
+/// `image_grids` found them, and the prefix prompt (with one token past it), which holds the first
+/// `p.images.len()` of them. The request handler encodes those (`encode_images_for`) for `ImagePark`.
+struct ImagePlan {
+    mmproj: PathBuf,
+    images: Vec<String>,
+    grids: Vec<(usize, usize)>,
+    hashes: Vec<u64>,
+    raw: Vec<Option<Vec<u8>>>,
+    p: vision::Prompt,
+}
+
 /// The tokens `POST /v1/state/prefill` parks for its body, and one token past them (see `GpuModel::prefill_park_with`),
 /// with what it found about them. `{"tokens": [...]}` parks exactly those. Otherwise the body is a chat request
 /// (messages, tools, reasoning_effort, ...), rendered as `/v1/chat/completions` renders its history: the tokens are
 /// the part of that history which the same request with one more user turn repeats (`Template::handoff_texts`), so
-/// that request starts from the parked state.
-fn state_prefix(body: &[u8], tok: &Tokenizer, tpl: Template, e: &Engine) -> anyhow::Result<(Vec<u32>, u32, serde_json::Value)> {
+/// that request starts from the parked state. A history with images is expanded as the chat path expands it
+/// (`build_image_prompt` with the projector `mmproj`), and the tokens are its cache keys (`vision::Prompt::cache_keys`,
+/// the images named by `image_key`), which the chat request's keys then start with; the plan says what to encode.
+fn state_prefix(body: &[u8], tok: &Tokenizer, tpl: Template, e: &Engine, mmproj: Option<&Path>)
+    -> anyhow::Result<(Vec<u32>, u32, serde_json::Value, Option<ImagePlan>)> {
     let v: serde_json::Value = serde_json::from_slice(body).context("the body must be JSON")?;
     if let Some(t) = v.get("tokens") {
         let ids: Vec<u32> = t.as_array().context("tokens: an array of token ids")?.iter()
             .map(|x| x.as_u64().and_then(|n| u32::try_from(n).ok()).context("tokens: token ids are whole numbers")).collect::<anyhow::Result<_>>()?;
         anyhow::ensure!(!ids.is_empty(), "tokens is empty");
         let next = *ids.last().unwrap();
-        return Ok((ids, next, json!({})));
+        return Ok((ids, next, json!({}), None));
     }
     let mut req = serve::chat_request(body)?;
-    anyhow::ensure!(req.messages.iter().all(|m| m.images.is_empty()), "image messages cannot be prefilled into a state");
     req.default_effort(e.reasoning_effort.as_deref());
     let (tpl, think) = tpl.with_effort(req.reasoning_effort.as_deref(), req.think);
     let (hist, next_hist, next_prompt) = tpl.handoff_texts(&req.messages, &req.tools, think.unwrap_or(e.think_default), req.preserve_thinking.unwrap_or(e.preserve_thinking));
-    let (a, b, c) = (tok.encode(&hist)?, tok.encode(&next_hist)?, tok.encode(&next_prompt)?);
+    let images: Vec<String> = req.messages.iter().flat_map(|m| m.images.iter().cloned()).collect();
+    let (mut plan, (a, b, c)) = if images.is_empty() {
+        (None, (tok.encode(&hist)?, tok.encode(&next_hist)?, tok.encode(&next_prompt)?))
+    } else {
+        let mmproj = mmproj.context("image input needs --mmproj")?;
+        let (grids, hashes, raw) = image_grids(mmproj, &images, true)?;
+        let input = ImageInput { grids: grids.clone(), embeddings: vec![], hashes: hashes.clone() };
+        let expand = |text: &str| build_image_prompt(tok, &input, &images, text);
+        let (pa, pb, pc) = (expand(&hist)?, expand(&next_hist)?, expand(&next_prompt)?);
+        let keys = (pa.cache_keys(&hashes), pb.cache_keys(&hashes), pc.cache_keys(&hashes));
+        (Some(ImagePlan { mmproj: mmproj.to_path_buf(), images, grids, hashes, raw, p: pb }), keys)
+    };
     let n = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
     anyhow::ensure!(n > 0 && n < b.len(), "nothing of this history is repeated by the next request's");
     anyhow::ensure!(c.starts_with(&b), "this template's prompt does not start with its history: chat requests would reuse nothing");
@@ -5260,7 +5317,11 @@ fn state_prefix(body: &[u8], tok: &Tokenizer, tpl: Template, e: &Engine) -> anyh
         info["trimmed"] = (a.len() - n).into();
         info["note"] = "the next request renders the end of this history differently (e.g. a final reply's reasoning, dropped once a user turn follows): only the shared part is parked".into();
     }
-    Ok((a[..n].to_vec(), b[n], info))
+    if let Some(pl) = plan.as_mut() {
+        pl.p = pl.p.truncate(n + 1)?;
+        info["images"] = pl.p.images.len().into();
+    }
+    Ok((a[..n].to_vec(), b[n], info, plan))
 }
 
 /// `GET /v1/state/{id}`: stream the state file at `path` as the response.
@@ -5490,7 +5551,7 @@ mod sched_prefill_tests {
 
     fn prefill(gone: &Arc<AtomicBool>) -> (Job, std::sync::mpsc::Receiver<anyhow::Result<serde_json::Value>>) {
         let (back, rx) = channel();
-        (Job::State { op: StateOp::Prefill { ids: vec![1, 2, 3], next: 4 }, owner: 0, admin: false, gone: gone.clone(), back }, rx)
+        (Job::State { op: StateOp::Prefill { ids: vec![1, 2, 3], next: 4, image: None }, owner: 0, admin: false, gone: gone.clone(), back }, rx)
     }
 
     fn chat() -> Job {
@@ -6247,18 +6308,40 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
         ("POST", "/v1/state/prefill") => {
             let Some(l) = l else { return send(&mut w, "503 Service Unavailable", json!({"error": {"message": "no model loaded", "type": "server_error"}})) };
             let t = Instant::now();
-            let (ids, next, mut info) = match state_prefix(&body, l.tok, l.tpl, e) {
+            let mmproj = e.mmproj_for(&l.path);
+            let (ids, next, mut info, plan) = match state_prefix(&body, l.tok, l.tpl, e, mmproj.as_deref()) {
                 Ok(x) => x,
                 Err(err) => return send(&mut w, "400 Bad Request", json!({"error": {"message": format!("{err:#}"), "type": "invalid_request_error"}})),
             };
             let tok_ms = t.elapsed().as_secs_f64() * 1e3;
+            // The images in the prefix are encoded here, as a chat request's are, before the model takes the prefill.
+            let (image, encode_ms) = match plan {
+                None => (None, 0.0),
+                Some(pl) => {
+                    let (t1, k) = (Instant::now(), pl.p.images.len());
+                    let needed: Vec<bool> = (0..pl.images.len()).map(|i| i < k).collect();
+                    match encode_images_for(&pl.mmproj, &pl.images, &pl.grids, &pl.hashes, &pl.raw, &needed, |need, f| l.r.with_vram_room(need, f)) {
+                        Ok(mut embs) => {
+                            embs.truncate(k);
+                            (Some(ImagePark { p: pl.p, embs, hashes: pl.hashes[..k].to_vec() }), t1.elapsed().as_secs_f64() * 1e3)
+                        }
+                        Err(err) => {
+                            let sent = send(&mut w, "400 Bad Request", json!({"error": {"message": format!("{err:#}"), "type": "invalid_request_error"}}));
+                            // Encoding an image can run on the GPU: a lost device still ends the server, as in the serve loop.
+                            serve::exit_if_gpu_dead(&err);
+                            return sent;
+                        }
+                    }
+                }
+            };
             say!("request: POST /v1/state/prefill key={} prompt={} tok", if who.name.is_empty() { "open" } else { &who.name }, ids.len());
             // Under `--parallel` the prefill may wait for a slot: `run_state` watches the connection meanwhile.
             if let Runner::Slot(c) = &mut l.r { c.conn = w.try_clone().ok(); }
-            match run_state(l, StateOp::Prefill { ids, next }, &who) {
+            match run_state(l, StateOp::Prefill { ids, next, image }, &who) {
                 Ok(mut v) => {
                     if let Some(o) = info.as_object_mut() { for (k, x) in std::mem::take(o) { v[k] = x; } }
                     v["timings"]["tokenize_ms"] = tok_ms.into();
+                    if v.get("images").is_some() { v["timings"]["encode_ms"] = encode_ms.into(); }
                     v["timings"]["total_ms"] = (t.elapsed().as_secs_f64() * 1e3).into();
                     info = v;
                     send(&mut w, "200 OK", info)
@@ -8244,5 +8327,111 @@ mod prompt_cache_path_tests {
         assert!(long_name.ends_with(".stratapc"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod state_image_tests {
+    use super::*;
+    use base64::Engine as _;
+
+    /// A synthetic `w` x `h` PNG as a data URL, as a client sends a screenshot.
+    fn png_url(w: u32, h: u32) -> String {
+        let img = image::RgbImage::from_fn(w, h, |x, y| image::Rgb([(x * 7) as u8, (y * 5) as u8, ((x + y) * 3) as u8]));
+        let mut png = Vec::new();
+        image::DynamicImage::ImageRgb8(img).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+        format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(&png))
+    }
+
+    /// A GGUF with one F32 tensor of 64 values `v`: the fingerprint reads a tensor's first 256 bytes.
+    fn tiny_gguf(path: &Path, v: f32) {
+        let mut b: Vec<u8> = b"GGUF".to_vec();
+        b.extend(3u32.to_le_bytes());
+        b.extend(1u64.to_le_bytes());
+        b.extend(1u64.to_le_bytes());
+        let s = |b: &mut Vec<u8>, x: &str| { b.extend((x.len() as u64).to_le_bytes()); b.extend(x.as_bytes()); };
+        s(&mut b, "general.architecture");
+        b.extend(8u32.to_le_bytes());
+        s(&mut b, "clip");
+        s(&mut b, "v.weight");
+        b.extend(1u32.to_le_bytes());
+        b.extend(64u64.to_le_bytes());
+        b.extend(0u32.to_le_bytes());
+        b.extend(0u64.to_le_bytes());
+        while b.len() % 32 != 0 { b.push(0); }
+        for _ in 0..64 { b.extend(v.to_le_bytes()); }
+        std::fs::write(path, b).unwrap();
+    }
+
+    /// Image keys name the projector by its weights, not its path: a copy of the file elsewhere (another server's
+    /// model directory) keys an image alike, another file does not, and another image differs.
+    #[test]
+    fn image_keys_follow_the_projector_file_not_its_path() {
+        let dir = std::env::temp_dir().join(format!("strata_image_key_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("b")).unwrap();
+        let (a, b, other) = (dir.join("mmproj-F16.gguf"), dir.join("b").join("mmproj-copy.gguf"), dir.join("other.gguf"));
+        tiny_gguf(&a, 1.0);
+        std::fs::copy(&a, &b).unwrap();
+        tiny_gguf(&other, 2.0);
+        let src = png_url(8, 8);
+        assert_eq!(image_key(&a, &src), image_key(&b, &src));
+        assert_ne!(image_key(&a, &src), image_key(&other, &src));
+        assert_ne!(image_key(&a, &src), image_key(&a, &png_url(8, 9)));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// `/v1/state/prefill` of a history with images parks keys that the chat request continuing it (the same messages
+    /// and images, one more user turn) starts with, up to that request's `keep`: the same expansion and the same image
+    /// keys, so that request takes the parked state. Uses the tokenizer of the model at `STRATA_MODEL` and the
+    /// projector beside it or at `STRATA_MMPROJ` (grid sizes only: no GPU, no encoding).
+    #[test]
+    fn image_history_prefix_is_the_chat_requests_prefix() {
+        let Some(model) = std::env::var_os("STRATA_MODEL").map(PathBuf::from) else { return eprintln!("STRATA_MODEL unset, skipping") };
+        let Some(mmproj) = std::env::var_os("STRATA_MMPROJ").map(PathBuf::from).or_else(|| vision::find_sibling(&model)) else {
+            return eprintln!("no mmproj beside {} and STRATA_MMPROJ unset, skipping", model.display())
+        };
+        let g = Gguf::open(&model).unwrap();
+        let tok = Tokenizer::from_gguf(&g).unwrap();
+        let tpl = Template::detect(g.meta.get("tokenizer.chat_template").and_then(|v| v.as_str()));
+        #[derive(clap::Parser)]
+        struct T { #[command(flatten)] e: super::Engine }
+        let e = <T as clap::Parser>::parse_from(["t"]).e;
+        let (shot, chart) = (png_url(320, 200), png_url(96, 64));
+        let image = |text: &str, url: &str| json!({"role": "user", "content": [{"type": "text", "text": text}, {"type": "image_url", "image_url": {"url": url}}]});
+        let messages = vec![
+            json!({"role": "system", "content": "You are a coding agent."}),
+            image("Here is the screen:", &shot),
+            json!({"role": "assistant", "content": "I see a dialog."}),
+            image("And the chart:", &chart),
+        ];
+        for effort in ["off", "low"] {
+            let body = json!({"messages": messages, "reasoning_effort": effort}).to_string();
+            let (ids, _, info, plan) = state_prefix(body.as_bytes(), &tok, tpl, &e, Some(&mmproj)).unwrap();
+            let plan = plan.expect("an image plan");
+            assert_eq!((plan.p.ids.len(), info["images"].as_u64()), (ids.len() + 1, Some(2)), "{info}");
+            assert_eq!(plan.p.cache_keys(&plan.hashes[..2])[..ids.len()], ids[..]);
+
+            // The chat path (`/v1/chat/completions`) for the same history and one more user turn.
+            let mut more = messages.clone();
+            more.push(json!({"role": "user", "content": "What changed?"}));
+            let mut req = serve::chat_request(json!({"messages": more, "reasoning_effort": effort}).to_string().as_bytes()).unwrap();
+            req.default_effort(e.reasoning_effort.as_deref());
+            let (tpl, think) = tpl.with_effort(req.reasoning_effort.as_deref(), req.think);
+            let (think, preserve) = (think.unwrap_or(e.think_default), req.preserve_thinking.unwrap_or(e.preserve_thinking));
+            let prompt = tpl.render(&req.messages, &req.tools, think, preserve, true);
+            let history = tpl.render(&req.messages, &req.tools, think, preserve, false);
+            let images: Vec<String> = req.messages.iter().flat_map(|m| m.images.iter().cloned()).collect();
+            let (grids, hashes, _) = image_grids(&mmproj, &images, false).unwrap();
+            assert_eq!(hashes, plan.hashes, "the same images under the same keys");
+            let input = ImageInput { grids, embeddings: vec![], hashes: hashes.clone() };
+            let p = build_image_prompt(&tok, &input, &images, &prompt).unwrap();
+            let keep = build_image_prompt(&tok, &input, &images, &history).unwrap().ids.len();
+            let keys = p.cache_keys(&hashes);
+            assert!(ids.len() <= keep && keys[..keep].starts_with(&ids), "effort {effort}: the chat request's keys do not start with the parked ones");
+            assert_eq!(p.positions[..plan.p.ids.len()], plan.p.positions[..], "the same M-RoPE positions");
+            // Nothing of this history is trimmed (it ends with a user turn): all of it is parked.
+            assert_eq!(Some(ids.len() as u64), info["history_tokens"].as_u64(), "effort {effort}: {info}");
+        }
     }
 }

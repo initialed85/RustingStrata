@@ -3049,16 +3049,41 @@ impl<'a> GpuModel<'a> {
         }
     }
 
-    /// Save up to 4 most recent `Parked` states to `self.prompt_cache_path` atomically.
-    pub fn save_prompt_cache(&self) -> anyhow::Result<()> {
-        let Some(path) = &self.prompt_cache_path else { return Ok(()) };
-        if self.parked.is_empty() { return Ok(()) }
-        self.write_states(path, &self.parked.iter().take(4).collect::<Vec<_>>())
+    /// The header to write `pk` under. A state parked while an image prompt had the draft head aside holds no head
+    /// buffers, though the model may have the head back by now: its header leaves the head's roles out, as a model
+    /// without the head writes it, and a reader with the head zeroes them (`state_file::Header::plan`). Refused when
+    /// the state matches the model's buffers neither with nor without the head (a state with the head while the
+    /// head is aside: the head's sizes are not known here).
+    fn header_for(&self, pk: &Parked) -> anyhow::Result<state_file::Header> {
+        let mut h = self.state_header();
+        if self.parked_fits(pk) { return Ok(h) }
+        let head = |r: &str| r.starts_with("mtp.") || r.starts_with("dflash.");
+        let n = pk.ids.len();
+        let fits = h.parts.len() == pk.parts.len() && h.parts.iter_mut().zip(&pk.parts).all(|(l, c)| {
+            if l.slot.len() != c.slot.len() { l.slot.retain(|(r, _)| !head(r)); }
+            if l.kv.len() != c.kv.len() { l.kv.retain(|(r, _)| !head(r)); }
+            l.slot.len() == c.slot.len() && l.slot.iter().zip(&c.slot).all(|((_, b), d)| *b == d.len())
+                && l.kv.len() == c.kv.len() && l.kv.iter().zip(&c.kv).all(|((_, row), d)| row * n == d.len())
+        });
+        ensure!(fits, "parked state {} does not match this model's buffers (with or without the draft head)", state_file::state_id(&pk.ids));
+        Ok(h)
     }
 
-    /// Write `entries` to `path` (a temporary file renamed over it), in the format `read_states` reads.
+    /// Save up to 4 most recent `Parked` states to `self.prompt_cache_path` atomically. A file has one header, so they
+    /// are the most recent of one shape: the model's own if any parked state has it, else that of the newest state
+    /// that has a header (an image prompt parks states without the draft head beside ones with it).
+    pub fn save_prompt_cache(&self) -> anyhow::Result<()> {
+        let Some(path) = &self.prompt_cache_path else { return Ok(()) };
+        let Some(first) = self.parked.iter().find(|p| self.parked_fits(p)).or_else(|| self.parked.iter().find(|p| self.header_for(p).is_ok())) else { return Ok(()) };
+        let entries: Vec<&Parked> = self.parked.iter().filter(|p| std::ptr::eq(*p, first) || p.same_shape(first)).take(4).collect();
+        self.write_states(path, &entries)
+    }
+
+    /// Write `entries` (of one shape: `save_prompt_cache`) to `path` (a temporary file renamed over it), in the format `read_states` reads,
+    /// under the header of the first (`header_for`).
     fn write_states(&self, path: &std::path::Path, entries: &[&Parked]) -> anyhow::Result<()> {
         use std::io::Write;
+        let header = match entries.first() { Some(pk) => self.header_for(pk)?, None => self.state_header() };
         if let Some(parent) = path.parent() && !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent)?;
         }
@@ -3067,7 +3092,7 @@ impl<'a> GpuModel<'a> {
         let tmp = std::path::PathBuf::from(tmp);
         let f = std::fs::File::create(&tmp)?;
         let mut w = std::io::BufWriter::with_capacity(8 << 20, f);
-        state_file::write_header(&mut w, &self.state_header())?;
+        state_file::write_header(&mut w, &header)?;
         w.write_all(&(entries.len() as u32).to_le_bytes())?;
         for pk in entries {
             w.write_all(&pk.owner.to_le_bytes())?;
@@ -3302,6 +3327,26 @@ impl<'a> GpuModel<'a> {
         ensure!(self.saved_ids == ids && self.saved_owner == owner && self.saved_pos == ids.len(), "the prefilled state was not saved (a windowed slot?)");
         self.park_shared(owner, ids)?;
         let bytes = self.parked.iter().find(|p| p.owner == owner && p.ids == ids).map_or(0, Parked::bytes);
+        Ok((reused, bytes))
+    }
+
+    /// `prefill_park_with` for an image prompt: `p` is the prefix to park and one token past it (`Prompt::truncate`),
+    /// `embs` and `hashes` its images' embeddings and source hashes. It goes through `prefill_image_with`, the path an
+    /// image chat request takes, with `keep` at the prefix, so the parked state is the one that request saves after
+    /// the same history, under the same keys (`Prompt::cache_keys`): the next request whose keys start with them
+    /// takes it. A draft head is set aside for it as for any image prompt, so the state holds no head buffers.
+    pub fn prefill_image_park_with(&mut self, p: &crate::vision::Prompt, embs: &[Vec<Vec<f32>>], hashes: &[u64], owner: u64,
+        between: &mut dyn FnMut(&mut Self) -> anyhow::Result<()>) -> anyhow::Result<(usize, usize)> {
+        let n = p.ids.len().saturating_sub(1);
+        ensure!(n > 0 && p.ids.len() <= self.ctx, "a prefix of {n} tokens does not fit --ctx {}", self.ctx);
+        ensure!(self.cache_ram > 0, "no prompt cache memory to park the state in (--cache-ram 0)");
+        ensure!(hashes.len() == p.images.len() && embs.len() == p.images.len(), "{} image(s), {} hash(es), {} embedding set(s)", p.images.len(), hashes.len(), embs.len());
+        self.owner = owner;
+        let keys = p.cache_keys(hashes);
+        let (_, reused) = self.prefill_image_with(p, embs, hashes, n, between)?;
+        ensure!(self.saved_ids == keys[..n] && self.saved_owner == owner && self.saved_pos == n, "the prefilled state was not saved (a windowed slot?)");
+        self.park_shared(owner, &keys[..n])?;
+        let bytes = self.parked.iter().find(|q| q.owner == owner && q.ids == keys[..n]).map_or(0, Parked::bytes);
         Ok((reused, bytes))
     }
 
@@ -5591,6 +5636,75 @@ mod tests {
         // A cache too small for the state refuses it rather than evicting everything.
         gm.cache_ram = 1;
         assert!(format!("{:#}", gm.import_state(&data, 9).unwrap_err()).contains("--cache-ram"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The KV handoff of a history with an image in it: `prefill_image_park_with` parks the prefix under the keys an
+    /// image chat request computes (`Prompt::cache_keys`), the state goes out as a file and into an emptied cache,
+    /// and the request that continues the history (the same image, one more turn) reuses all of it, with the logits
+    /// of a cold prefill of that request. The same history with another image at that place reuses nothing.
+    #[test]
+    fn image_state_handoff_round_trip() {
+        use super::state_file;
+        use crate::vision::expand_images;
+        let dir = std::env::temp_dir().join(format!("strata_image_state_rt_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("tiny-vl.gguf");
+        crate::testutil::make_qwen3_vl(&path);
+        let g = Gguf::open(&path).unwrap();
+        let m = Model::load(&g).unwrap();
+        assert!(m.cfg.mrope_sections.is_some());
+        let Ok(bk) = crate::backend::open(None, 0) else { eprintln!("SKIP: no GPU backend"); return };
+        let mut gm = GpuModel::load(&m, bk, 128, 0, 0, 0).unwrap();
+        gm.cache_ram = 64 << 20;
+        // Vocabulary of 8: 5 = vision_start, 6 = image_pad, 7 = vision_end. Text, a 3x2 image, text; then one more turn.
+        let (vs, pad, ve) = (5, 6, 7);
+        let hist: Vec<u32> = vec![1, 2, vs, pad, ve, 3, 4, 1, 2];
+        let mut more = hist.clone();
+        more.extend([3, 1, 4, 2]);
+        let grids = [(3, 2)];
+        let h = expand_images(&hist, vs, ve, pad, &grids).unwrap();
+        let full = expand_images(&more, vs, ve, pad, &grids).unwrap();
+        let keep = h.ids.len();
+        assert!(full.ids.starts_with(&h.ids));
+        let embs: Vec<Vec<Vec<f32>>> = vec![(0..6).map(|i| (0..64).map(|j| ((i * 7 + j * 3) % 11) as f32 * 0.02 - 0.1).collect()).collect()];
+        let hashes = [0x1234_5678_9abc_def0u64];
+        let keys = full.cache_keys(&hashes);
+
+        // The cold reference, as another key.
+        gm.owner = 99;
+        let (cold, reused) = gm.prefill_image_with(&full, &embs, &hashes, keep, &mut |_| Ok(())).unwrap();
+        assert_eq!(reused, 0);
+        gm.reset().unwrap();
+        gm.parked.clear();
+
+        // `/v1/state/prefill` sends the prefix and one token past it.
+        let pre = full.truncate(keep + 1).unwrap();
+        let (reused, bytes) = gm.prefill_image_park_with(&pre, &embs, &hashes, 7, &mut |_| Ok(())).unwrap();
+        assert_eq!(reused, 0);
+        assert!(bytes > 0);
+        let id = state_file::state_id(&keys[..keep]);
+        assert!(gm.list_states(Some(7)).iter().any(|s| s.0 == id && s.1 == keep && s.4), "parked as a shared prefix under the chat request's keys");
+        let file = dir.join("state.bin");
+        gm.export_state(&id, Some(7), &file).unwrap();
+        let data = std::fs::read(&file).unwrap();
+
+        gm.reset().unwrap();
+        gm.parked.clear();
+        let (id2, n, _, _) = gm.import_state(&data, 9).unwrap();
+        assert_eq!((id2.as_str(), n), (id.as_str(), keep));
+        gm.owner = 9;
+        assert_eq!(gm.cached_image_prefix(&keys, keep), keep, "the chat path skips encoding the image");
+        let (warm, reused) = gm.prefill_image_with(&full, &embs, &hashes, keep, &mut |_| Ok(())).unwrap();
+        assert_eq!(reused, keep, "the imported prefix is reused in full");
+        let diff = cold.iter().zip(&warm).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+        assert!(diff < 1e-2, "logits after the imported state differ from a cold prefill by {diff}");
+
+        // Another image in the same place: its key differs, so neither the parked state nor the slot's is reused.
+        gm.reset().unwrap();
+        let (_, reused) = gm.prefill_image_with(&full, &embs, &[hashes[0] ^ 1], keep, &mut |_| Ok(())).unwrap();
+        assert_eq!(reused, 0);
         std::fs::remove_dir_all(&dir).ok();
     }
 

@@ -29,6 +29,19 @@ impl Prompt {
         for (s, &h) in self.images.iter().zip(hashes) { k[s.start] = 1 << 31 | (h ^ h >> 32) as u32; }
         k
     }
+
+    /// The first `n` tokens of the prompt, with the images that end within them (a prefix of `images`, so the same
+    /// prefix of the embeddings and hashes goes with it). Refused when token `n` falls inside an image: a prefix
+    /// cannot hold part of one (`/v1/state/prefill` parks a prefix of an image prompt).
+    pub fn truncate(&self, n: usize) -> anyhow::Result<Prompt> {
+        anyhow::ensure!(n > 0 && n <= self.ids.len(), "a prefix of {n} of {} tokens", self.ids.len());
+        if let Some(s) = self.images.iter().find(|s| s.start < n && n < s.start + s.n_tokens()) {
+            bail!("the prefix ends at token {n}, inside the image at {}..{}", s.start, s.start + s.n_tokens());
+        }
+        let images: Vec<ImageSpan> = self.images.iter().filter(|s| s.start + s.n_tokens() <= n).cloned().collect();
+        let next_position = if n == self.ids.len() { self.next_position } else { self.positions[n][0] };
+        Ok(Prompt { ids: self.ids[..n].to_vec(), positions: self.positions[..n].to_vec(), images, next_position })
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -145,6 +158,24 @@ mod tests {
         assert!(a[2] >= 1 << 31 && a[2] != b[2], "the image's first row names its source");
         assert_eq!(a[3..], p.ids[3..]);
         assert_eq!(a, p.cache_keys(&[7]));
+    }
+
+    #[test]
+    fn truncate_keeps_whole_images_only() {
+        // Two 2x2 images: [1, vs, pad x4, ve, 2, vs, pad x4, ve, 3].
+        let p = expand_images(&[1, 10, 20, 30, 2, 10, 20, 30, 3], 10, 30, 20, &[(2, 2), (2, 2)]).unwrap();
+        assert_eq!(p.images.iter().map(|s| s.start).collect::<Vec<_>>(), [2, 9]);
+        let t = p.truncate(9).unwrap();
+        assert_eq!((t.ids.len(), t.images.len()), (9, 1), "the first image ends at 6, the second starts at 9");
+        assert_eq!(t.ids, p.ids[..9]);
+        assert_eq!(t.positions, p.positions[..9]);
+        assert_eq!(t.next_position, p.positions[9][0]);
+        assert_eq!(t.cache_keys(&[7]), p.cache_keys(&[7, 8])[..9], "a prefix's keys are the prompt's keys' prefix");
+        assert!(p.truncate(4).is_err(), "inside the first image");
+        assert!(p.truncate(12).is_err(), "inside the second image");
+        assert_eq!(p.truncate(14).unwrap().images.len(), 2);
+        assert_eq!(p.truncate(p.ids.len()).unwrap().next_position, p.next_position);
+        assert!(p.truncate(0).is_err() && p.truncate(p.ids.len() + 1).is_err());
     }
 
     #[test]
