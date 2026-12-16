@@ -52,6 +52,14 @@ void main() {
     }
     if (TQ_K) rotate_q(qv, lane);
     for (uint k0 = 0; k0 <= last_max; k0 += BK) {
+        // QSA: a key tile that no query of this workgroup sees (no bit of its 4-key blocks set in any of the bq mask
+        // rows) is skipped whole: no load, no barrier. Every task would skip each of its keys anyway, so the result is
+        // unchanged; at depth most tiles are left out. BK keys are BK / 4 bits of one 128-key mask word.
+        if (uint64_t(p.qm) != 0) {
+            uint w = k0 >> 7, nb = BK / 4u, bits = nb >= 32u ? 0xffffffffu : ((1u << nb) - 1u) << ((k0 >> 2) & 31u), seen = 0u;
+            for (uint i = 0; i < p.bq && q0 + i < p.t; i++) seen |= p.qm.v[(p.q_off + q0 + i) * p.mw + w];
+            if ((seen & bits) == 0u) continue;  // uniform in the workgroup
+        }
         barrier();
         // All threads load the tile (inactive tasks too, they still reach the barrier). Rows past the last key are
         // zeroed; no task reads them, since every task masks k > last_q below.
