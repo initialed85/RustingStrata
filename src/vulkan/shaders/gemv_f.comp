@@ -6,12 +6,14 @@ layout(local_size_x_id = 6) in;
 #include "common.glsl"
 #include "deq.glsl"
 
-layout(push_constant) uniform P { U8 w; F32 x; F32 y; uint xs; uint ys; uint cols; uint rows; float sc; } p;
+// With rows2 not 0, rows rows .. rows + rows2 come from a second matrix w2 into y2 (rows2 apart; scale sc2), as gemv_q's
+// dual matrix (gemvq2): one dispatch for two matrices, each row's sums unchanged.
+layout(push_constant) uniform P { U8 w; F32 x; F32 y; uint xs; uint ys; uint cols; uint rows; float sc; uint64_t w2; uint64_t y2; uint rows2; float sc2; } p;
 layout(constant_id = 5) const uint NT = 1;
 
-void step(uint row, uint lane, uint s, inout float acc[NT]) {
+void step(U8 w, uint row, uint lane, uint s, inout float acc[NT]) {
     float v[8];
-    deq8(p.w, row * rowb(p.cols) + s * SBB, lane, v);
+    deq8(w, row * rowb(p.cols) + s * SBB, lane, v);
     [[unroll]] for (uint t = 0; t < NT; t++) {
         uint o = t * p.xs + s * 256 + lane * 8;
         acc[t] += v[0] * p.x.v[o] + v[1] * p.x.v[o + 1] + v[2] * p.x.v[o + 2] + v[3] * p.x.v[o + 3]
@@ -21,16 +23,19 @@ void step(uint row, uint lane, uint s, inout float acc[NT]) {
 
 void main() {
     uint row = gl_WorkGroupID.x * (gl_WorkGroupSize.x / 32) + WARP, lane = LANE;
-    if (row >= p.rows) return;
+    if (row >= p.rows + p.rows2) return;
+    bool sec = row >= p.rows;
+    U8 w = sec ? U8(p.w2) : p.w;
+    if (sec) row -= p.rows;
     float acc[NT];
     [[unroll]] for (uint t = 0; t < NT; t++) acc[t] = 0.0;
     // Four super-blocks per step so their loads overlap; the sums keep their order.
     uint s = 0, nsb = p.cols >> 8;
-    for (; s + 4 <= nsb; s += 4) [[unroll]] for (uint j = 0; j < 4; j++) step(row, lane, s + j, acc);
-    for (; s < nsb; s++) step(row, lane, s, acc);
-    if ((p.cols & 255) > lane * 8) step(row, lane, nsb, acc);
+    for (; s + 4 <= nsb; s += 4) [[unroll]] for (uint j = 0; j < 4; j++) step(w, row, lane, s + j, acc);
+    for (; s < nsb; s++) step(w, row, lane, s, acc);
+    if ((p.cols & 255) > lane * 8) step(w, row, lane, nsb, acc);
     [[unroll]] for (uint t = 0; t < NT; t++) {
         float a = warp_sum(acc[t]);
-        if (lane == 0) p.y.v[t * p.ys + row] = a * p.sc;
+        if (lane == 0) { if (sec) F32(p.y2).v[t * p.rows2 + row] = a * p.sc2; else p.y.v[t * p.ys + row] = a * p.sc; }
     }
 }

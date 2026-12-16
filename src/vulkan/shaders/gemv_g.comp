@@ -18,7 +18,7 @@ layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float 
 layout(buffer_reference, std430, buffer_reference_align = 4) buffer I32 { int v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 4) buffer U32 { uint v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 2) buffer U16 { uint16_t v[]; };
-layout(push_constant) uniform P { U16 w; F32 x; F32 y; uint64_t w2; uint64_t y2; I32 ids; uint ys; uint rows; uint rows2; uint cols; float sc1; float sc2; uint xs; } p;
+layout(push_constant) uniform P { U16 w; F32 x; F32 y; uint64_t w2; uint64_t y2; I32 ids; uint ys; uint rows; uint rows2; uint cols; float sc1; float sc2; uint xs; float ssc; } p;
 layout(constant_id = 1) const uint T = 8;     // ggml type: 8 Q8_0, 12 Q4_K, 14 Q6_K
 layout(constant_id = 5) const uint NT = 1;    // inputs (1 to 4)
 const uint R = 2;                             // rows a subgroup (Q8_0: rows a workgroup)
@@ -27,6 +27,21 @@ layout(constant_id = 6) const uint KS = 4;     // Q8_0: subgroups a row's blocks
 shared float red[NSG][R][NT];
 
 float h2f(uint h) { return unpackHalf2x16(h).x; }
+// ssc not 0 (hyper-connection down GEMV): the first matrix's outputs y become silu(y * ssc), as hc_silu would do to them
+// afterwards (common.glsl's fdiv, expf_ and silu, copied: the same float operations).
+float fdiv(float a, float b) {
+    float y0 = 1.0 / b;
+    precise float y = fma(fma(-b, y0, 1.0), y0, y0), q = a * y, r = fma(fma(-q, b, a), y, q);
+    return isinf(a) || isinf(b) || b == 0.0 ? a / b : r;
+}
+float expf_(float x) {
+    precise float t = clamp(fma(x, uintBitsToFloat(0x3bbb989du), 0.5), 0.0, 1.0), y = floor(t * 252.0);
+    if (fma(t, 252.0, -y) < 0.0) y -= 1.0;
+    precise float r = fma(x, uintBitsToFloat(0x32a57060u), fma(x, uintBitsToFloat(0x3fb8aa3bu), 126.0 - y));
+    return exp2(r) * uintBitsToFloat(uint(y + 1.0) << 23);
+}
+float silu(float x) { return fdiv(x, 1.0 + expf_(-x)); }
+float out_v(float v, bool second) { return (!second && p.ssc != 0.0) ? silu(v * p.ssc) : v; }
 int s8(uint v, uint b) { return int(v << (24 - 8 * b)) >> 24; }  // signed byte b of v
 
 // Row sums of one subgroup: rows w_r (u16 index of the row's first block) of type T against x.
@@ -179,7 +194,7 @@ void main() {
             F32 y = sec[r] ? F32(p.y2) : p.y;
             uint ys = sec[r] ? p.rows2 : p.ys;
             float sc = sec[r] ? p.sc2 : p.sc1;
-            [[unroll]] for (uint t = 0; t < NT; t++) if (lane == 0) y.v[t * ys + lr[r]] = acc[r][t] * sc;
+            [[unroll]] for (uint t = 0; t < NT; t++) if (lane == 0) y.v[t * ys + lr[r]] = out_v(acc[r][t] * sc, sec[r]);
         }
         return;
     }
@@ -190,7 +205,7 @@ void main() {
         float sc = sec[r] ? p.sc2 : p.sc1;
         [[unroll]] for (uint t = 0; t < NT; t++) {
             float v = subgroupAdd(acc[r][t]);
-            if (lane == 0) y.v[t * ys + lr[r]] = v * sc;
+            if (lane == 0) y.v[t * ys + lr[r]] = out_v(v * sc, sec[r]);
         }
     }
 }

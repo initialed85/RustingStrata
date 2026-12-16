@@ -4,9 +4,16 @@ layout(local_size_x = 32) in;
 // Workgroup = 256 values c.. of row t (at x + t * xs): quant_x into the gemvn layout at q, all int8 rows, then all
 // scales. With u not null it quantizes silu(x) * u (the SwiGLU, rows of u as x's). With o not null the f32 values
 // quantized also go to o (at x's offsets): Apple GPUs' gemv_g reads the f32 SwiGLU output, not its int8 copy.
-layout(push_constant) uniform P { F32 x; U32 q; F32 u; uint xs; uint n; F32 o; } p;
+// swiglu_q2 (workgroup z = 1): a second SwiGLU set (x2, q2, u2, o2; rows2 rows of n2, packed) in the same dispatch; with
+// rows (or rows2) not 0 a set has that many rows (the scales follow its int8 rows), else gl_NumWorkGroups.y.
+layout(push_constant) uniform P { F32 x; U32 q; F32 u; uint xs; uint n; F32 o; F32 x2; U32 q2; F32 u2; F32 o2; uint n2; uint rows; uint rows2; } p;
 void main() {
     uint t = gl_WorkGroupID.y, c = gl_WorkGroupID.x * 256;
-    quant_x(p.x, t * p.xs + c, min(256, p.n - c), F32(0ul), 0.0, p.u, p.q, (t * p.n + c) / 4,
-            F32(uint64_t(p.q) + gl_NumWorkGroups.y * p.n), (t * p.n + c) / 32, p.o, t * p.xs + c);
+    bool b = gl_WorkGroupID.z != 0;
+    F32 x = b ? p.x2 : p.x, u = b ? p.u2 : p.u, o = b ? p.o2 : p.o;
+    U32 q = b ? p.q2 : p.q;
+    uint n = b ? p.n2 : p.n, xs = b ? p.n2 : p.xs, rows = b ? p.rows2 : p.rows, nr = rows != 0 ? rows : gl_NumWorkGroups.y;
+    if (t >= nr || c >= n) return;
+    quant_x(x, t * xs + c, min(256, n - c), F32(0ul), 0.0, u, q, (t * n + c) / 4,
+            F32(uint64_t(q) + nr * n), (t * n + c) / 32, o, t * xs + c);
 }

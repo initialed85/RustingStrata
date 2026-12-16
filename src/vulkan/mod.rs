@@ -29,6 +29,7 @@ const SPV_NOF64: &[(&str, &[u8])] = &[
     ("quant_q8", include_bytes!("spv_nof64/quant_q8.spv")),
     ("quant_xq", include_bytes!("spv_nof64/quant_xq.spv")),
     ("qsa_pool", include_bytes!("spv_nof64/qsa_pool.spv")),
+    ("hc_mix", include_bytes!("spv_nof64/hc_mix.spv")),
     ("rms_norm", include_bytes!("spv_nof64/rms_norm.spv")),
     ("rope_neox", include_bytes!("spv_nof64/rope_neox.spv")),
     ("situ_q", include_bytes!("spv_nof64/situ_q.spv")),
@@ -1092,7 +1093,7 @@ impl Vk {
             ensure!(!turbo || n % 128 == 0, "turbo KV cache: head_dim {n} is not a multiple of 128");
         }
         let ts = (base as f64).powf(-2.0 / n_rot as f64);
-        self.run("rms_norm", &[self.0.llama], [rows, 1, 1], &[&x, &w, &out, &0u64, &(x_stride as u32), &(n as u32), &(n as u32), &eps, &step, &ts, &(per as u32), &(n_rot as u32), &0u64, &v, &kc, &vc, &kvt])
+        self.run("rms_norm", &[self.0.llama], [rows, 1, 1], &[&x, &w, &out, &0u64, &(x_stride as u32), &(n as u32), &(n as u32), &eps, &step, &ts, &(per as u32), &(n_rot as u32), &0u64, &v, &kc, &vc, &kvt, &0u32])
     }
     /// Record kernel `name` over `groups` workgroups with push constants `args`.
     fn run(&self, name: &'static str, spec: &[u32], groups: [usize; 3], args: &[&dyn Arg]) -> anyhow::Result<()> {
@@ -1205,6 +1206,13 @@ impl State {
 /// Without cooperative matrices, `gemm_raw` takes gemm_f_dp2 instead of gemm_f_dp: on Apple GPUs by default (same
 /// results bit for bit, 11% faster on the M2 Max), elsewhere only with STRATA_VK_GEMM2=1; STRATA_VK_GEMM2=0 turns it
 /// off. Read per call, like STRATA_VK_TILE2, so a test can compare the two in one process.
+/// The bit-exact decode fusions of the hyper-connection ops (rms_norm_streams in one dispatch, hc_silu in the down GEMV,
+/// quant_xq in hc_mix): on by default, STRATA_VK_HC_FUSE=0 turns them off (A/B and bisecting).
+fn hc_fuse() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("STRATA_VK_HC_FUSE").ok().as_deref() != Some("0"))
+}
+
 fn gemm2(apple: bool) -> bool {
     match std::env::var("STRATA_VK_GEMM2").ok().as_deref() { Some("1") => true, Some("0") => false, _ => apple }
 }
@@ -1528,7 +1536,10 @@ impl Backend for Vk {
 
     fn sync(&self) -> anyhow::Result<()> { self.0.flush(&mut self.0.st()) }
 
-    fn batch_overlaps(&self) -> bool { true }
+    /// Apple GPUs go through MoltenVK, which runs every compute encoder serially (MTLDispatchTypeSerial): a batch's dispatches do not overlap there,
+    /// the callers then pair what they would have overlapped (qkv and gate in one GEMV), one dispatch fewer, the same
+    /// results. STRATA_VK_HC_FUSE=0 keeps the overlapping form.
+    fn batch_overlaps(&self) -> bool { !(self.0.apple && hc_fuse()) }
 
     /// A reusable command buffer per key, submitted without waiting. `STRATA_NO_GRAPH` runs `f` every time instead.
     fn batch(&self, f: &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> {
@@ -1660,11 +1671,11 @@ impl Backend for Vk {
             // Rows per workgroup as CUDA gemv_cfg: 8 for tall matrices, else 1 (hc_attn_up 10240 x 320).
             let wpb = if w.rows >= 4096 { 8 } else { 1 };
             let spec = [&spec[..], &[32 * wpb as u32]].concat();
-            return self.run("gemv_f", &spec, [w.rows.div_ceil(wpb), 1, 1], &[&w.ptr, &x, &y, &(x_stride as u32), &(y_stride as u32), &nc, &(w.rows as u32), &w.scale]);
+            return self.run("gemv_f", &spec, [w.rows.div_ceil(wpb), 1, 1], &[&w.ptr, &x, &y, &(x_stride as u32), &(y_stride as u32), &nc, &(w.rows as u32), &w.scale, &0u64, &0u64, &0u32, &0f32]);
         }
         if let Some(rpw) = self.gemv_g_rows(w.ty, w.cols, nt, x) {
             let spec = [&spec[..], &[self.gemv_g_ks(w.cols)]].concat();
-            return self.run("gemv_g", &spec, [w.rows.div_ceil(rpw), 1, 1], &[&w.ptr, &x, &y, &0u64, &0u64, &0u64, &(y_stride as u32), &(w.rows as u32), &0u32, &nc, &w.scale, &1.0f32, &(x_stride as u32)]);
+            return self.run("gemv_g", &spec, [w.rows.div_ceil(rpw), 1, 1], &[&w.ptr, &x, &y, &0u64, &0u64, &0u64, &(y_stride as u32), &(w.rows as u32), &0u32, &nc, &w.scale, &1.0f32, &(x_stride as u32), &0f32]);
         }
         let xq = if xq != 0 { xq } else {
             ensure!(nt * w.cols * 9 / 8 <= XQ, "gemv: {nt} x {} inputs do not fit the quantized-x buffer", w.cols);
@@ -1676,6 +1687,14 @@ impl Backend for Vk {
         self.run("gemv_q", &spec, [w.rows.div_ceil(8 * r as usize), 1, 1], &[&w.ptr, &xq, &y, &0u64, &0u64, &0u64, &(y_stride as u32), &(w.rows as u32), &0u32, &nc, &w.scale, &1.0f32])
     }
     fn gemvq2(&self, a: &GpuTensor, b: &GpuTensor, x: u64, x_stride: usize, xq: u64, ya: u64, yb: u64, nt: usize) -> anyhow::Result<()> {
+        if hc_fuse() && a.ty == b.ty && a.cols == b.cols && a.ty.float_x() && (1..=crate::cpu_worker::TMAX).contains(&nt) {
+            // Both float matrices in one gemv_f dispatch (the router and the shared expert's gate, QSA's two projections).
+            let (nc, spec) = (gemv_cols(self.0.llama, a.ty, a.cols)?, [&self.wspec(a.ty)[..], &[nt as u32]].concat());
+            let wpb = if a.rows >= 4096 { 8 } else { 1 };
+            let spec = [&spec[..], &[32 * wpb as u32]].concat();
+            return self.run("gemv_f", &spec, [(a.rows + b.rows).div_ceil(wpb), 1, 1],
+                &[&a.ptr, &x, &ya, &(x_stride as u32), &(a.rows as u32), &nc, &(a.rows as u32), &a.scale, &b.ptr, &yb, &(b.rows as u32), &b.scale]);
+        }
         if a.ty != b.ty || a.cols != b.cols || a.ty.float_x() {
             self.gemvq(a, x, x_stride, xq, ya, a.rows, nt)?;
             return self.gemvq(b, x, x_stride, xq, yb, b.rows, nt);
@@ -1685,7 +1704,7 @@ impl Backend for Vk {
         if let Some(rpw) = self.gemv_g_rows(a.ty, a.cols, nt, x) {
             let spec = [&spec[..], &[self.gemv_g_ks(a.cols)]].concat();
             return self.run("gemv_g", &spec, [(a.rows + b.rows).div_ceil(rpw), 1, 1],
-                &[&a.ptr, &x, &ya, &b.ptr, &yb, &0u64, &(a.rows as u32), &(a.rows as u32), &(b.rows as u32), &nc, &a.scale, &b.scale, &(x_stride as u32)]);
+                &[&a.ptr, &x, &ya, &b.ptr, &yb, &0u64, &(a.rows as u32), &(a.rows as u32), &(b.rows as u32), &nc, &a.scale, &b.scale, &(x_stride as u32), &0f32]);
         }
         let xq = if xq != 0 { xq } else {
             ensure!(nt * a.cols * 9 / 8 <= XQ, "gemvq2: {nt} x {} inputs do not fit the quantized-x buffer", a.cols);
@@ -1697,6 +1716,14 @@ impl Backend for Vk {
         self.run("gemv_q", &spec, [(a.rows + b.rows).div_ceil(8 * r as usize), 1, 1],
             &[&a.ptr, &xq, &ya, &b.ptr, &yb, &0u64, &(a.rows as u32), &(a.rows as u32), &(b.rows as u32), &nc, &a.scale, &b.scale])
     }
+    fn gemvq2_silu_n(&self, a: &GpuTensor, b: &GpuTensor, x: u64, x_stride: usize, ya: u64, yb: u64, nt: usize, sc: f32) -> anyhow::Result<bool> {
+        if !hc_fuse() || a.ty != b.ty || a.cols != b.cols || sc == 0.0 || !(1..=crate::cpu_worker::TMAX).contains(&nt) { return Ok(false) }
+        let Some(rpw) = self.gemv_g_rows(a.ty, a.cols, nt, x) else { return Ok(false) };
+        let (nc, spec) = (gemv_cols(self.0.llama, a.ty, a.cols)?, [&self.wspec(a.ty)[..], &[nt as u32], &[self.gemv_g_ks(a.cols)]].concat());
+        self.run("gemv_g", &spec, [(a.rows + b.rows).div_ceil(rpw), 1, 1],
+            &[&a.ptr, &x, &ya, &b.ptr, &yb, &0u64, &(a.rows as u32), &(a.rows as u32), &(b.rows as u32), &nc, &a.scale, &b.scale, &(x_stride as u32), &sc])?;
+        Ok(true)
+    }
     fn supports_gemv_rows(&self) -> bool { true }
     fn gemv_rows(&self, w: &GpuTensor, x: u64, ids: u64, n_rows: usize, y: u64) -> anyhow::Result<()> {
         self.gemv_rows_n(w, x, w.cols, 0, ids, n_rows, y, 1)
@@ -1707,7 +1734,7 @@ impl Backend for Vk {
         let (nc, spec) = (gemv_cols(self.0.llama, w.ty, w.cols)?, [&self.wspec(w.ty)[..], &[nt as u32]].concat());
         if let Some(rpw) = self.gemv_g_rows(w.ty, w.cols, nt, x) {
             let spec = [&spec[..], &[self.gemv_g_ks(w.cols)]].concat();
-            return self.run("gemv_g", &spec, [n_rows.div_ceil(rpw), 1, 1], &[&w.ptr, &x, &y, &0u64, &0u64, &ids, &(n_rows as u32), &(n_rows as u32), &0u32, &nc, &w.scale, &1.0f32, &(x_stride as u32)]);
+            return self.run("gemv_g", &spec, [n_rows.div_ceil(rpw), 1, 1], &[&w.ptr, &x, &y, &0u64, &0u64, &ids, &(n_rows as u32), &(n_rows as u32), &0u32, &nc, &w.scale, &1.0f32, &(x_stride as u32), &0f32]);
         }
         let xq = if xq != 0 { xq } else {
             ensure!(nt * w.cols * 9 / 8 <= XQ, "gemv_rows: {nt} x {} do not fit quantized-x buffer", w.cols);
@@ -1725,18 +1752,39 @@ impl Backend for Vk {
         self.run("dequant", &self.wspec(w.ty), [rows, 1, 1], &[&w.ptr, &out, &gemv_cols(0, w.ty, w.cols)?, &w.scale])
     }
     fn quant_xq(&self, x: u64, x_stride: usize, n: usize, nt: usize, out: u64) -> anyhow::Result<()> {
-        self.run("quant_xq", &[self.0.llama], [n.div_ceil(256), nt, 1], &[&x, &out, &0u64, &(x_stride as u32), &(n as u32), &0u64])
+        self.run("quant_xq", &[self.0.llama], [n.div_ceil(256), nt, 1], &[&x, &out, &0u64, &(x_stride as u32), &(n as u32), &0u64, &0u64, &0u64, &0u64, &0u64, &0u32, &0u32, &0u32])
     }
     // The SwiGLU computed while quantizing x for the GEMV: one dispatch fewer (on CUDA a separate quantization lost).
     fn swiglu_q(&self, g: u64, u: u64, n: usize, rows: usize, xq: u64) -> anyhow::Result<u64> {
-        self.run("swiglu_q", &[self.0.llama], [n.div_ceil(256), rows, 1], &[&g, &xq, &u, &(n as u32), &(n as u32), &(if self.0.apple { g } else { 0u64 })])?;
+        self.run("swiglu_q", &[self.0.llama], [n.div_ceil(256), rows, 1], &[&g, &xq, &u, &(n as u32), &(n as u32), &(if self.0.apple { g } else { 0u64 }), &0u64, &0u64, &0u64, &0u64, &0u32, &0u32, &0u32])?;
         Ok(xq)
+    }
+    /// Both SwiGLUs (the routed experts' and the shared expert's) in one dispatch, workgroup z picking the set: each
+    /// value quantized as swiglu_q does.
+    fn swiglu_q2(&self, a: (u64, u64, usize, usize, u64), b: (u64, u64, usize, usize, u64)) -> anyhow::Result<bool> {
+        if !hc_fuse() || a.4 == 0 || b.4 == 0 { return Ok(false) }
+        let (oa, ob) = if self.0.apple { (a.0, b.0) } else { (0, 0) };
+        self.run("swiglu_q", &[self.0.llama], [a.2.max(b.2).div_ceil(256), a.3.max(b.3), 2], &[&a.0, &a.4, &a.1, &(a.2 as u32), &(a.2 as u32), &oa,
+            &b.0, &b.4, &b.1, &ob, &(b.2 as u32), &(a.3 as u32), &(b.3 as u32)])?;
+        Ok(true)
     }
     fn rms_norm(&self, x: u64, x_stride: usize, w: u64, out: u64, out_stride: usize, n: usize, rows: usize, eps: f32) -> anyhow::Result<()> {
         self.rms_norm_q(x, x_stride, w, out, out_stride, n, rows, eps, 0, 0)
     }
     fn rms_norm_q(&self, x: u64, x_stride: usize, w: u64, out: u64, out_stride: usize, n: usize, rows: usize, eps: f32, xq: u64, res: u64) -> anyhow::Result<()> {
-        self.run("rms_norm", &[self.0.llama], [rows, 1, 1], &[&x, &w, &out, &xq, &(x_stride as u32), &(out_stride as u32), &(n as u32), &eps, &0u64, &0f64, &0u32, &0u32, &res, &0u64, &0u64, &0u64, &0u64])
+        self.run("rms_norm", &[self.0.llama], [rows, 1, 1], &[&x, &w, &out, &xq, &(x_stride as u32), &(out_stride as u32), &(n as u32), &eps, &0u64, &0f64, &0u32, &0u32, &res, &0u64, &0u64, &0u64, &0u64, &0u32])
+    }
+    /// All streams in one dispatch (a row per stream and token, gamma by stream): the same per-row arithmetic as one
+    /// rms_norm per stream, 1 dispatch for hc. STRATA_VK_HC_FUSE=0 keeps one per stream.
+    fn rms_norm_streams(&self, x: u64, w: u64, out: u64, n: usize, hc: usize, nt: usize, eps: f32) -> anyhow::Result<()> {
+        if !hc_fuse() {
+            for s in 0..hc {
+                let o = 4 * (s * n) as u64;
+                self.rms_norm(x + o, hc * n, w + o, out + o, hc * n, n, nt, eps)?;
+            }
+            return Ok(());
+        }
+        self.run("rms_norm", &[self.0.llama], [hc * nt, 1, 1], &[&x, &w, &out, &0u64, &(n as u32), &(n as u32), &(n as u32), &eps, &0u64, &0f64, &0u32, &0u32, &0u64, &0u64, &0u64, &0u64, &0u64, &(hc as u32)])
     }
     fn rms_norm_rope(&self, x: u64, x_stride: usize, w: u64, out: u64, n: usize, rows: usize, eps: f32, per: usize, n_rot: usize, step: u64, base: f32) -> anyhow::Result<()> {
         self.rms_norm_rope_kv(x, x_stride, w, out, n, rows, eps, per, n_rot, step, base, 0, 0, 0)
@@ -2039,7 +2087,16 @@ impl Backend for Vk {
     }
     fn hc_silu(&self, x: u64, sc: f32, n: usize) -> anyhow::Result<()> { self.run("hc_silu", &[], [n.div_ceil(256), 1, 1], &[&x, &sc, &(n as u32)]) }
     fn hc_mix(&self, xn: u64, g: u64, out: u64, n: usize, hc: usize, nt: usize) -> anyhow::Result<()> {
-        self.run("hc_mix", &[], [n.div_ceil(256), nt, 1], &[&xn, &g, &out, &(n as u32), &(hc as u32)])
+        self.run("hc_mix", &[self.0.llama], [n.div_ceil(256), nt, 1], &[&xn, &g, &out, &(n as u32), &(hc as u32), &0u64])
+    }
+    /// hc_mix with quant_xq's work for each 256 values in the same workgroup: one dispatch, the same results.
+    fn hc_mix_q(&self, xn: u64, g: u64, out: u64, n: usize, hc: usize, nt: usize, xq: u64) -> anyhow::Result<()> {
+        if !hc_fuse() || hc >= 256 {
+            self.hc_mix(xn, g, out, n, hc, nt)?;
+            if xq != 0 { self.quant_xq(out, n, n, nt, xq)?; }
+            return Ok(());
+        }
+        self.run("hc_mix", &[self.0.llama], [n.div_ceil(256), nt, 1], &[&xn, &g, &out, &(n as u32), &(hc as u32), &xq])
     }
     fn hc_write(&self, r: u64, out: u64, inj: u64, n: usize, hc: usize, nt: usize, clear: bool) -> anyhow::Result<()> {
         self.run("hc_write", &[], [n.div_ceil(256), nt, 1], &[&r, &out, &inj, &(n as u32), &(hc as u32), &(clear as u32)])
