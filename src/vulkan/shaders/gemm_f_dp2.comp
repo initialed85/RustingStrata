@@ -1,0 +1,96 @@
+#version 460
+// gemm_f_dp with another invocation layout, for devices without cooperative matrices (Apple GPUs through MoltenVK).
+// Same contract as gemm_f.glsl (64 weight rows x up to 128 positions a workgroup, tile lists, act, sc), the same f16
+// inputs (x clamped to the f16 range, weights decoded by deq8 in the same 64-deep steps) and the same arithmetic per
+// output: one invocation sums it, fma(x.y, w.y, fma(x.x, w.x, acc)) over k in order. So the results are gemm_f_dp's
+// bit for bit (tests/vulkan_gemm2.rs). What differs:
+// - an invocation owns 4 consecutive positions x 8 consecutive rows (gemm_f_dp: the mma.sync fragment layout,
+//   positions and rows 8 apart), and the shared tiles are k-pair major (one half2 word per position or row), so it
+//   reads 12 adjacent words per k pair from 2 runs instead of 12 scattered ones;
+// - a subgroup whose 16 positions are all past cnt (part-full expert tiles) skips its products.
+// M2 Max, Q8_0 2048 x 2048 at 4096 positions: 5.6 -> 6.2 TFLOP/s. Kept as scalar uint arrays: the same tiles
+// declared as uvec4 (component writes, vector reads) ran at 3.7 TFLOP/s through MoltenVK, 8 x 8 outputs an invocation
+// at 3.9, and f32 tiles (no unpacks) at 4.1.
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x = 256) in;
+#include "common.glsl"
+#define SHARED_TABLES
+#include "deq.glsl"
+layout(buffer_reference, std430, buffer_reference_align = 8) buffer U64 { uint64_t v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer V4 { vec4 v[]; };
+layout(push_constant) uniform P { U64 tiles; uint64_t wd; V4 x; I32 xrow; F32 y; uint nd; uint xs; uint ys; uint rows; uint nk; uint act; float sc; } p;  // nk: K steps of 64 (cols / 64)
+const uint BM = 128, BN = 64, BK = 64, KP = BK / 2, PX = BM + 4, PW = BN + 4;  // words per k pair of X and of W
+shared uint xs[KP * PX], ws[KP * PW];
+uint h2(float a, float b) { return packFloat2x16(f16vec2(a, b)); }
+#define XS(kp, c) xs[(kp) * PX + (c)]
+#define WS(kp, c) ws[(kp) * PW + (c)]
+
+// As gemm_f_dp: invocation decodes values 8 j .. 8 j + 7 of step kb for rows tid / 8 + 32 q (q < 2).
+void ldw(U8 wt, uint n0, uint kb, uint tid, out uint wv[8]) {
+    uint sb = kb / 4, part = kb % 4;
+    [[unroll]] for (uint q = 0; q < 2; q++) {
+        uint r = tid / 8 + 32 * q, j = tid % 8;
+        float v[8] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+        if (n0 + r < p.rows) deq8(wt, (n0 + r) * rowb(p.nk * 64) + sb * SBB, part * 8 + j, v);
+        [[unroll]] for (uint e = 0; e < 4; e++) wv[4 * q + e] = h2(v[2 * e], v[2 * e + 1]);
+    }
+}
+void stw(uint tid, uint wv[8]) {
+    [[unroll]] for (uint q = 0; q < 2; q++) [[unroll]] for (uint e = 0; e < 4; e++) WS((tid % 8u) * 4u + e, tid / 8u + 32u * q) = wv[4 * q + e];
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x, n0 = gl_WorkGroupID.x * BN, m0, cnt;
+    U8 wt;
+    if (uint64_t(p.tiles) != 0) {
+        uint64_t t = p.tiles.v[2 * gl_WorkGroupID.y + 1];
+        wt = U8(p.tiles.v[2 * gl_WorkGroupID.y]); m0 = uint(t); cnt = uint(t >> 32);
+    } else {
+        wt = U8(p.wd); m0 = gl_WorkGroupID.y * BM; cnt = min(BM, p.nd - m0);
+    }
+    load_tables();
+    uint tx = tid % 8u, ty = tid / 8u;  // rows n0 + 8 tx .., positions 4 ty ..
+    bool busy = 16u * (ty / 4u) < cnt;
+    float acc[4][8];
+    [[unroll]] for (uint i = 0; i < 4; i++) [[unroll]] for (uint j = 0; j < 8; j++) acc[i][j] = 0.0;
+    uint xc = (tid & 15u) * 4u, xb[8];
+    [[unroll]] for (uint q = 0; q < 8; q++) {
+        uint r = (tid >> 4) + 16u * q;
+        xb[q] = r < cnt ? ((uint64_t(p.xrow) != 0 ? uint(p.xrow.v[m0 + r]) : m0 + r) * p.xs + xc) / 4u : ~0u;
+    }
+    uint wv[8];
+    ldw(wt, n0, 0, tid, wv);
+    stw(tid, wv);
+    for (uint kb = 0; kb < p.nk; kb++) {
+        [[unroll]] for (uint q = 0; q < 8; q++) {
+            uint r = (tid >> 4) + 16u * q;
+            vec4 v = xb[q] != ~0u ? p.x.v[xb[q] + kb * BK / 4u] : vec4(0.0);
+            v = clamp(v, vec4(-65504.0), vec4(65504.0));
+            XS(xc / 2u, r) = h2(v.x, v.y); XS(xc / 2u + 1u, r) = h2(v.z, v.w);
+        }
+        barrier();
+        if (kb + 1u < p.nk) ldw(wt, n0, kb + 1u, tid, wv);
+        if (busy) for (uint k = 0; k < KP; k++) {
+            uint xo = k * PX + 4u * ty, wo = k * PW + 8u * tx;
+            uvec4 xa = uvec4(xs[xo], xs[xo + 1u], xs[xo + 2u], xs[xo + 3u]);
+            uvec4 wa = uvec4(ws[wo], ws[wo + 1u], ws[wo + 2u], ws[wo + 3u]), wz = uvec4(ws[wo + 4u], ws[wo + 5u], ws[wo + 6u], ws[wo + 7u]);
+            vec2 xv[4], wf[8];
+            [[unroll]] for (uint e = 0; e < 4; e++) { xv[e] = unpackHalf2x16(xa[e]); wf[e] = unpackHalf2x16(wa[e]); wf[4 + e] = unpackHalf2x16(wz[e]); }
+            [[unroll]] for (uint i = 0; i < 4; i++) [[unroll]] for (uint j = 0; j < 8; j++)
+                acc[i][j] = fma(xv[i].y, wf[j].y, fma(xv[i].x, wf[j].x, acc[i][j]));
+        }
+        barrier();
+        if (kb + 1u < p.nk) stw(tid, wv);
+    }
+    [[unroll]] for (uint i = 0; i < 4; i++) {
+        uint r = 4u * ty + i;
+        if (r >= cnt) break;
+        [[unroll]] for (uint j = 0; j < 8; j++) {
+            uint n = n0 + 8u * tx + j;
+            if (n >= p.rows) break;
+            uint o = (m0 + r) * p.ys + n;
+            float v = acc[i][j] * p.sc;
+            p.y.v[o] = p.act == 0 ? v : p.act == 1 ? silu(p.y.v[o]) * v : p.y.v[o] + v;
+        }
+    }
+}

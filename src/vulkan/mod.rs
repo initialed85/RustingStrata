@@ -56,6 +56,7 @@ const SPV: &[(&str, &[u8])] = &[
     ("dflash2_conv", include_bytes!("spv/dflash2_conv.spv")),
     ("gemm_f", include_bytes!("spv/gemm_f.spv")),
     ("gemm_f_dp", include_bytes!("spv/gemm_f_dp.spv")),
+    ("gemm_f_dp2", include_bytes!("spv/gemm_f_dp2.spv")),
     ("gemm_fs", include_bytes!("spv/gemm_fs.spv")),
     ("gemmi", include_bytes!("spv/gemmi.spv")),
     ("gemmi_16", include_bytes!("spv/gemmi_16.spv")),
@@ -1025,7 +1026,7 @@ pub(crate) static VK_KCOUNT: std::sync::LazyLock<Mutex<std::collections::HashMap
 
 /// Spike (decode profile): a kernel's label, its name plus the weight type for the weight kernels ("gemv_q:Q4_K").
 fn klabel(name: &str, spec: &[u32]) -> String {
-    let weight = matches!(name, "gemv_q" | "gemv_g" | "gemv_qf" | "gemv_f" | "moe_gemv_q" | "moe_gemv_f" | "moe_down_combine" | "dequant" | "gemm_f" | "gemm_f_dp" | "gemmi_dp");
+    let weight = matches!(name, "gemv_q" | "gemv_g" | "gemv_qf" | "gemv_f" | "moe_gemv_q" | "moe_gemv_f" | "moe_down_combine" | "dequant" | "gemm_f" | "gemm_f_dp" | "gemm_f_dp2" | "gemmi_dp");
     match spec.get(1).and_then(|&id| GgmlType::from_u32(id).ok()) {
         Some(t) if weight => format!("{name}:{}", t.name()),
         _ => name.to_string(),
@@ -1201,6 +1202,13 @@ impl State {
     }
 }
 
+/// Without cooperative matrices, `gemm_raw` takes gemm_f_dp2 instead of gemm_f_dp: on Apple GPUs by default (same
+/// results bit for bit, 11% faster on the M2 Max), elsewhere only with STRATA_VK_GEMM2=1; STRATA_VK_GEMM2=0 turns it
+/// off. Read per call, like STRATA_VK_TILE2, so a test can compare the two in one process.
+fn gemm2(apple: bool) -> bool {
+    match std::env::var("STRATA_VK_GEMM2").ok().as_deref() { Some("1") => true, Some("0") => false, _ => apple }
+}
+
 /// An op the Vulkan backend does not have yet.
 
 impl Vk {
@@ -1257,6 +1265,11 @@ impl Vk {
         if f {
             if !same { q8.1 = None; }
             let args: [&dyn Arg; 12] = [&tiles, &wd, &x, &xrow, &y, &(nd as u32), &(x_stride as u32), &(y_stride as u32), tail[0], tail[1], tail[2], tail[3]];
+            // gemm_f_dp2 (Apple GPUs, STRATA_VK_GEMM2): the same products, bit for bit, in a layout that reads shared memory
+            // in runs (see its header and `gemm2`).
+            if !self.0.coop && gemm2(self.0.apple) {
+                return self.run("gemm_f_dp2", &spec, grid, &args);
+            }
             self.run(if !self.0.coop { "gemm_f_dp" } else if sm { "gemm_fs" } else { "gemm_f" }, &spec, grid, &args)?;
             // Tile lists: gemm_f skips the tiles of at most 32 positions, which gemm_fs takes (as gemms_* on CUDA).
             if self.0.coop && tiles != 0 { self.run("gemm_fs", &spec, grid, &args)?; }
@@ -1985,7 +1998,7 @@ impl Backend for Vk {
                     let hper = g.min(32);
                     let bq = 32 / hper;
                     let hgroups = g.div_ceil(hper);
-                    // Experiment, opt-in: STRATA_VK_TILE2=1 runs attn_prefill_tile2, the same tiling with 32 keys per
+                    // Experiment, opt-in: STRATA_VK_TILE2=1 runs attn_prefill_tile2, the same tiling with 8 keys per
                     // subgroup step (a reduce-scatter instead of a subgroupAdd per key, one exp per key). Head dims 128 /
                     // 256 and non-turbo KV only. Not the default: see docs/macos-moltenvk-results.md (prefill section).
                     let tile2 = std::env::var("STRATA_VK_TILE2").ok().as_deref() == Some("1")
