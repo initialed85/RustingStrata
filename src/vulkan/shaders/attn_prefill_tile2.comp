@@ -3,13 +3,13 @@
 // 32 subgroups) handles `hper` query heads that share one KV head times `bq` queries (32 tasks, one per subgroup), and
 // shares a 32 KB f16 K/V tile in shared memory. What differs is the inner loop, which attn_prefill_tile runs one key at a
 // time: a subgroupAdd of the score (5 shuffles) and two exps on every lane for every key, about 95 instructions per key
-// for 16 useful FMAs. Here a subgroup takes 32 keys at once:
-// - every lane forms its partial dot products for the 32 keys (4 dimensions per vec4 load);
-// - a reduce-scatter (31 shuffles for 32 keys) leaves lane L with key L's full score;
-// - softmax once per 32 keys: one max and one sum over the subgroup, one exp per key, spread over the lanes;
+// for 16 useful FMAs. Here a subgroup takes GK keys at once (8 by default):
+// - every lane forms its partial dot products for the GK keys (4 dimensions per vec4 load);
+// - a reduce-scatter (about one shuffle per key) leaves lane L with key L % GK's full score;
+// - softmax once per GK keys: one max and one sum over the subgroup, one exp per key, spread over the lanes;
 // - P V with each key's probability broadcast by one shuffle.
 // Same answer as attn_prefill_tile up to rounding (the sums run in another order, and the running max is rescaled per
-// 32 keys instead of per key). Head dims 128 and 256, K/V modes f16, q8, q4, q2 (no turbo); the host picks
+// GK keys instead of per key). Head dims 128 and 256, K/V modes f16, q8, q4, q2 (no turbo); the host picks
 // attn_prefill_tile for anything else.
 layout(local_size_x = 1024) in;
 #include "common.glsl"
@@ -19,9 +19,10 @@ const uint HD4 = HD / 4;                      // uvec2 (4 x f16) words per row
 const uint PV = HD / 128;                     // vec4s per lane: lane owns dims 4 * lane + 128 * j + (0..3)
 const uint BK = 8192 / HD;                    // keys per tile: 32 or 64
 #ifndef GK
-// Keys per subgroup step: 4, 8, 16 or 32. 8 and 16 are faster on the M2 Max but garble real prompts (open: they match
-// attn_prefill_tile to 1e-6 call by call in the model and in tests/vulkan_tile2.rs), so 32 is the default.
-#define GK 32
+// Keys per subgroup step: 4, 8, 16 or 32. 8 is fastest on the M2 Max; 32 spills registers. GK 8 / 16 were once logged
+// as garbling real prompts; that does not reproduce with this source (docs/macos-moltenvk-results.md): they move the
+// logits as much as reordering attn_prefill_tile's own sums does, and no more.
+#define GK 8
 #endif
 layout(push_constant) uniform P { F32 q; U16 kc; U16 vc; F32 qg; F32 o; I32 step; uint t; uint nh; uint nkv; float scale; U32 qm; uint mw; uint bq; uint hper; uint hgroups; uint q_off; F32 sink; int win; } p;
 shared uvec2 sk[2048], sv[2048];
