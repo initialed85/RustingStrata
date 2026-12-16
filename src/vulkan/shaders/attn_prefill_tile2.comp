@@ -1,0 +1,129 @@
+#version 460
+// Prefill attention for Apple GPUs (no cooperative matrices), tiled like attn_prefill_tile: one workgroup (1024 threads,
+// 32 subgroups) handles `hper` query heads that share one KV head times `bq` queries (32 tasks, one per subgroup), and
+// shares a 32 KB f16 K/V tile in shared memory. What differs is the inner loop, which attn_prefill_tile runs one key at a
+// time: a subgroupAdd of the score (5 shuffles) and two exps on every lane for every key, about 95 instructions per key
+// for 16 useful FMAs. Here a subgroup takes 32 keys at once:
+// - every lane forms its partial dot products for the 32 keys (4 dimensions per vec4 load);
+// - a reduce-scatter (31 shuffles for 32 keys) leaves lane L with key L's full score;
+// - softmax once per 32 keys: one max and one sum over the subgroup, one exp per key, spread over the lanes;
+// - P V with each key's probability broadcast by one shuffle.
+// Same answer as attn_prefill_tile up to rounding (the sums run in another order, and the running max is rescaled per
+// 32 keys instead of per key). Head dims 128 and 256, K/V modes f16, q8, q4, q2 (no turbo); the host picks
+// attn_prefill_tile for anything else.
+layout(local_size_x = 1024) in;
+#include "common.glsl"
+#extension GL_KHR_shader_subgroup_vote : require
+layout(constant_id = 1) const uint HD = 256;  // 128 or 256 (host spec constant)
+const uint HD4 = HD / 4;                      // uvec2 (4 x f16) words per row
+const uint PV = HD / 128;                     // vec4s per lane: lane owns dims 4 * lane + 128 * j + (0..3)
+const uint BK = 8192 / HD;                    // keys per tile: 32 or 64
+#ifndef GK
+// Keys per subgroup step: 4, 8, 16 or 32. 8 and 16 are faster on the M2 Max but garble real prompts (open: they match
+// attn_prefill_tile to 1e-6 call by call in the model and in tests/vulkan_tile2.rs), so 32 is the default.
+#define GK 32
+#endif
+layout(push_constant) uniform P { F32 q; U16 kc; U16 vc; F32 qg; F32 o; I32 step; uint t; uint nh; uint nkv; float scale; U32 qm; uint mw; uint bq; uint hper; uint hgroups; uint q_off; F32 sink; int win; } p;
+shared uvec2 sk[2048], sv[2048];
+uvec2 ld4(U16 c, uint off, uint mode) {
+    if (mode == 0u) { U32 w = U32(uint64_t(c)); return uvec2(w.v[off / 2u], w.v[off / 2u + 1u]); }
+    return ldkv4(c, off, HD, mode);
+}
+vec4 h4(uvec2 u) { return vec4(unpackHalf2x16(u.x), unpackHalf2x16(u.y)); }
+// One reduce-scatter step: lanes with bit o set keep the upper n values, the others the lower n, and add the partner's.
+#define RS(o, n) { bool up = (lane & uint(o)) != 0u; [[unroll]] for (uint i = 0u; i < uint(n); i++) { \
+    float keep = up ? s[i + uint(n)] : s[i], send = up ? s[i] : s[i + uint(n)]; s[i] = keep + subgroupShuffleXor(send, uint(o)); } }
+void main() {
+    uint tid = gl_LocalInvocationID.x, task = WARP, lane = LANE;
+    uint g = p.nh / p.nkv;
+    uint kvh = gl_WorkGroupID.y / p.hgroups, head_group = gl_WorkGroupID.y % p.hgroups;
+    uint q0 = gl_WorkGroupID.x * p.bq;
+    if (q0 >= p.t) return;
+    uint head_local = task / p.bq, q_local = task % p.bq;
+    uint h = kvh * g + head_group * p.hper + head_local, q = q0 + q_local;
+    bool live = q < p.t && head_local < p.hper && head_group * p.hper + head_local < g;
+    uint qr = min(q, p.t - 1), hr = min(h, p.nh - 1);
+    uint pos0 = uint(p.step.v[0]), last_max = pos0 + p.q_off + min(q0 + p.bq, p.t) - 1, last_q = pos0 + p.q_off + q;
+    uint kvd = p.nkv * HD, kvo = kvh * HD;
+    const float NEG = uintBitsToFloat(0xff800000u);
+    vec4 qv[PV], acc[PV];
+    float m = NEG, l = 0.0;
+    bool first = true;
+    [[unroll]] for (uint j = 0; j < PV; j++) {
+        uint b = (qr * p.nh + hr) * HD + 4u * lane + 128u * j;
+        qv[j] = live ? vec4(p.q.v[b], p.q.v[b + 1u], p.q.v[b + 2u], p.q.v[b + 3u]) * p.scale : vec4(0.0);
+        acc[j] = vec4(0.0);
+    }
+    for (uint k0 = 0; k0 <= last_max; k0 += BK) {
+        // QSA: a key tile that no query of this workgroup sees (no bit of its 4-key blocks set in any of the bq mask
+        // rows) is skipped whole: no load, no barrier. Every task would skip each of its keys anyway, so the result is
+        // unchanged; at depth most tiles are left out. BK keys are BK / 4 bits of one 128-key mask word.
+        if (uint64_t(p.qm) != 0) {
+            uint w = k0 >> 7, nb = BK / 4u, bits = nb >= 32u ? 0xffffffffu : ((1u << nb) - 1u) << ((k0 >> 2) & 31u), seen = 0u;
+            for (uint i = 0; i < p.bq && q0 + i < p.t; i++) seen |= p.qm.v[(p.q_off + q0 + i) * p.mw + w];
+            if ((seen & bits) == 0u) continue;  // uniform in the workgroup
+        }
+        barrier();
+        for (uint i = tid; i < 2048u; i += 1024u) {
+            uint r = i / HD4, c = i % HD4, k = k0 + r;
+            bool ok = k <= last_max;
+            uint off = ok ? k * kvd + kvo + 4u * c : 0u;
+            sk[i] = ok ? ld4(p.kc, off, KV_MODE) : uvec2(0u);
+            sv[i] = ok ? ld4(p.vc, off, VKV_MODE) : uvec2(0u);
+        }
+        barrier();
+        if (!live) continue;
+        [[unroll]] for (uint g0 = 0; g0 < BK; g0 += GK) {
+            uint kb = k0 + g0;
+            if (kb > last_q) break;  // uniform in the subgroup: every key of this group and the next is masked
+            // Lane L judges key kb + L % GK. A group with no visible key (causal edge, QSA blocks left out) is skipped
+            // before any arithmetic: under a QSA mask at depth most groups are.
+            uint k = kb + (lane & (GK - 1u));
+            bool ok = k <= last_q && !(p.win > 0 && k + uint(p.win) <= last_q) && !(uint64_t(p.qm) != 0 && !qsa_bit(p.qm, p.mw, p.q_off + q, k));
+            if (!subgroupAny(ok)) continue;
+            float s[GK];
+            [[unroll]] for (uint r = 0; r < GK; r++) {
+                float a = 0.0;
+                [[unroll]] for (uint j = 0; j < PV; j++) a += dot(qv[j], h4(sk[(g0 + r) * HD4 + lane + 32u * j]));
+                s[r] = a;
+            }
+            // Reduce-scatter over the low lane bits, then plain sums over the rest: lane L ends with key L % GK.
+#if GK == 32
+            RS(16, 16) RS(8, 8) RS(4, 4) RS(2, 2) RS(1, 1)
+#elif GK == 16
+            RS(8, 8) RS(4, 4) RS(2, 2) RS(1, 1) s[0] += subgroupShuffleXor(s[0], 16u);
+#elif GK == 8
+            RS(4, 4) RS(2, 2) RS(1, 1) s[0] += subgroupShuffleXor(s[0], 8u); s[0] += subgroupShuffleXor(s[0], 16u);
+#else
+            RS(2, 2) RS(1, 1) s[0] += subgroupShuffleXor(s[0], 4u); s[0] += subgroupShuffleXor(s[0], 8u); s[0] += subgroupShuffleXor(s[0], 16u);
+#endif
+            float sc = ok ? s[0] : NEG;
+            float mt = subgroupMax(sc);
+            float mn = first ? mt : max(m, mt), c = first ? 0.0 : expf_(m - mn);
+            float e = ok ? expf_(sc - mn) : 0.0;
+            float es = subgroupAdd(lane < GK ? e : 0.0);
+            l = first ? es : fma(l, c, es);
+            first = false;
+            m = mn;
+            [[unroll]] for (uint j = 0; j < PV; j++) acc[j] *= c;
+            [[unroll]] for (uint r = 0; r < GK; r++) {
+                // A hidden key is skipped, not multiplied by 0: its V row is never read (as in attn_prefill_tile), so
+                // a non-finite value there cannot turn the sum into NaN. pr is the same on every lane.
+                float pr = subgroupShuffle(e, r);
+                if (pr != 0.0) [[unroll]] for (uint j = 0; j < PV; j++) acc[j] = fma(vec4(pr), h4(sv[(g0 + r) * HD4 + lane + 32u * j]), acc[j]);
+            }
+        }
+    }
+    if (!live) return;
+    float skv = uint64_t(p.sink) != 0 ? p.sink.v[h] : NEG;
+    float M = max(m, skv), scl = m == NEG ? 0.0 : expf_(m - M);
+    float den = l * scl + (uint64_t(p.sink) == 0 ? 0.0 : expf_(skv - M));
+    float inv = den > 0.0 ? fdiv(scl, den) : 0.0;
+    [[unroll]] for (uint j = 0; j < PV; j++) {
+        [[unroll]] for (uint e = 0; e < 4u; e++) {
+            uint col = 4u * lane + 128u * j + e;
+            float gate = uint64_t(p.qg) != 0 ? sigmoid(p.qg.v[q * p.nh * 2 * HD + h * 2 * HD + HD + col]) : 1.0;
+            p.o.v[q * p.nh * HD + h * HD + col] = acc[j][e] * inv * gate;
+        }
+    }
+}

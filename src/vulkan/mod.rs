@@ -45,6 +45,7 @@ const SPV: &[(&str, &[u8])] = &[
     ("attn_prefill_dp", include_bytes!("spv/attn_prefill_dp.spv")),
     ("attn_prefill_llama", include_bytes!("spv/attn_prefill_llama.spv")),
     ("attn_prefill_tile", include_bytes!("spv/attn_prefill_tile.spv")),
+    ("attn_prefill_tile2", include_bytes!("spv/attn_prefill_tile2.spv")),
     ("attn_prefill_128", include_bytes!("spv/attn_prefill_128.spv")),
     ("attn_prefill_256", include_bytes!("spv/attn_prefill_256.spv")),
     ("conv_silu", include_bytes!("spv/conv_silu.spv")),
@@ -964,6 +965,9 @@ impl Inner {
         let code = (if self.no_f64 { SPV_NOF64.iter().find(|s| s.0 == name) } else { None }).or_else(|| SPV.iter().find(|s| s.0 == name)).with_context(|| format!("no Vulkan kernel {name}"))?.1;
         // One choke point for Workgroup shared memory: the driver creates such a pipeline and faults at dispatch.
         spv_smem::check_shared_memory(name, spec, self.kv_k_mode, self.kv_v_mode, self.smem_limit)?;
+        // Kernel development: STRATA_VK_SPV_DIR=<dir> takes <dir>/<name>.spv instead of the built-in module when it exists.
+        let over = std::env::var_os("STRATA_VK_SPV_DIR").and_then(|d| std::fs::read(std::path::Path::new(&d).join(format!("{name}.spv"))).ok());
+        let code: &[u8] = over.as_deref().unwrap_or(code);
         let words = ash::util::read_spv(&mut std::io::Cursor::new(code))?;
         let m = unsafe { self.dev.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&words), None) }?;
         let n = spec.len() as u32;
@@ -1981,7 +1985,12 @@ impl Backend for Vk {
                     let hper = g.min(32);
                     let bq = 32 / hper;
                     let hgroups = g.div_ceil(hper);
-                    return self.run("attn_prefill_tile", &[0, hd as u32], [n.div_ceil(bq), nkv * hgroups, 1],
+                    // Experiment, opt-in: STRATA_VK_TILE2=1 runs attn_prefill_tile2, the same tiling with 32 keys per
+                    // subgroup step (a reduce-scatter instead of a subgroupAdd per key, one exp per key). Head dims 128 /
+                    // 256 and non-turbo KV only. Not the default: see docs/macos-moltenvk-results.md (prefill section).
+                    let tile2 = std::env::var("STRATA_VK_TILE2").ok().as_deref() == Some("1")
+                        && matches!(hd, 128 | 256) && self.0.kv_k_mode < 4 && self.0.kv_v_mode < 4 && self.0.llama == 0;
+                    return self.run(if tile2 { "attn_prefill_tile2" } else { "attn_prefill_tile" }, &[0, hd as u32], [n.div_ceil(bq), nkv * hgroups, 1],
                         &[&q, &kc, &vc, &qg, &out, &step, &(n as u32), &(nh as u32), &(nkv as u32), &scale, &qm, &(mw as u32),
                           &(bq as u32), &(hper as u32), &(hgroups as u32), &(q_off as u32), &sink, &(win as i32)]);
                 }

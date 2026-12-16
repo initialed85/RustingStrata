@@ -415,3 +415,93 @@ Correctness: greedy output stays coherent (short prompts, a 3.5k-token summary, 
 not byte-identical to the original kernels. `gemv_g` sums f32 x, not int8 x, and in another order, so it cannot keep
 the cross-backend bitwise contract. That is why it is Apple-only. The kernels match a CPU reference to a relative
 error of 2–4e-7, against 1e-2 for the int8-x `gemv_q`.
+
+## Prefill profile and the QSA tile skip (branch `prefill-perf`, 16 Dec)
+
+The question: where does a long prefill go on the M2 Max, and what can be done without a native Metal backend. The setup
+was the live server's: `5f8600f`, k8v4, `--chunk 2048`, `STRATA_VK_ATTN_BUDGET=8388608`. The runs used `bench --pp ...
+--tg 4 --reps 1` over a real text file (docs and sources), one process, nothing else on the GPU.
+
+### Where the time goes
+
+| Prompt | Prefill, baseline | Time to first token | Prefill with attention skipped (`STRATA_VK_SKIP=attn_prefill_tile`) |
+|---:|---:|---:|---:|
+| 4k | 368 tok/s | 11 s | 441 tok/s |
+| 16k | 318 tok/s | 52 s | |
+| 32k | 252 tok/s | 130 s | 465 tok/s |
+| 64k | 172 tok/s | 380 s | (~465) |
+
+- **Everything except attention** runs at a flat ~450-465 tok/s whatever the depth: GEMMs (`gemm_f_dp`, 61% of a
+  short chunk per the earlier profile), DeltaNet, MoE routing. That is the ceiling for any attention fix.
+- **Prefill attention** (`attn_prefill_tile`, 10 of the 40 layers) is 46% of a 32k prefill and ~63% of a 64k one.
+- **Host and sync are negligible**: `sample` of a 64k prefill has the main thread 99.9% in `vkWaitForFences`. The MoE
+  router's readback (one wait per layer per chunk) is ~1,300 waits for 64k, about a second in total.
+- **Why attention is expensive here**: Qwen4-35B-A3B has QSA. Past ~2k tokens each query sees only its `idx_top_k`
+  2048 selected cells, as a block mask (1 bit per 4 keys). `attn_prefill_tile` honoured the mask per key, but it still
+  loaded and dequantised every K/V tile of the whole prefix into shared memory and checked every key's bit. At depth
+  that is almost all of its work, and it grows with depth squared.
+
+### The fix: skip tiles nobody sees (`attn_prefill_tile.comp`)
+
+Before loading a tile, the workgroup ORs the mask words of its `bq` queries. When none of the tile's blocks is set,
+it skips the tile whole: no load, no barrier. Each task would have skipped each of those keys anyway, so the arithmetic
+is unchanged. The greedy 30k-token generation is **byte-identical** to the old kernel's.
+
+| Prompt | Baseline | Tile skip | Gain | Time to first token |
+|---:|---:|---:|---:|---|
+| 4k | 368 tok/s | 394 tok/s | +7% | 11.1 s → 10.4 s |
+| 16k | 318 tok/s | 332 tok/s | +4% | 51.5 s → 49.3 s |
+| 32k | 252 tok/s | 296 tok/s | +17% | 130 s → 111 s |
+| 64k | 172 tok/s | 259 tok/s | +50% | 380 s → 253 s |
+| 30k `generate` (real prompt) | 259 tok/s | 297 tok/s | +15% | |
+
+The gain grows with depth as the mask gets sparser. The rest of the 64k gap to ~460 tok/s is the tiles some query of
+the workgroup does see, plus the per-key bit checks inside them.
+
+Other devices that take the tiled path (no cooperative matrices) get the same skip, and their numbers do not change
+either. Devices with cooperative matrices use other kernels and are not affected.
+
+### Tried: `attn_prefill_tile2` (opt-in experiment, `STRATA_VK_TILE2=1`)
+
+This is the same tiling with a different inner loop. A subgroup takes several keys per step, and a reduce-scatter
+leaves lane L with key L's score: about 1 shuffle per key instead of a 5-shuffle `subgroupAdd`, and one exp per key
+instead of two on every lane. P·V broadcasts each probability with one shuffle, and K/V load as `uvec2` (4 × f16).
+
+| Keys per step (`GK`) | 16k prefill | 30k `generate` | Output |
+|---|---:|---:|---|
+| old kernel | 318 tok/s | 259 tok/s | reference |
+| 32 | 291 (284 with group skip) | 284 | coherent |
+| 16 | 356 | 345 | **garbage** ("## Assistant:" repeated) |
+| 8 | 379 | 335 | **garbage** |
+| 4 | 287 | | |
+
+GK = 32 spills registers: 32 partial scores per lane at 1024 threads. GK = 8 / 16 are fast but break real prompts,
+and the cause is not found:
+- `tests/vulkan_tile2.rs` matches `attn_prefill_tile` and decode attention to ~1e-6 (rel L2). It covers f16 / q8 /
+  q4 / k8v4, head dims 128 and 256, 2048-query chunks at depth 6000 with budget slicing, 300 queries at depth 40000,
+  and QSA masks.
+- In the model, a debug mode that ran both kernels on every call's real inputs found ≤ 1.1e-6 everywhere (150 calls,
+  no non-finite values, no out-of-bounds writes in a 4 MB guard band either side).
+- Yet any run whose `out` takes tile2's values garbles. That includes tile2 into a scratch buffer then copied into
+  `out`, and full GPU syncs around the attention. With the old kernel's values in `out` and tile2 into the scratch,
+  the output is correct.
+
+With the tile skip in both kernels, tile2 at GK = 32 is slower than the old kernel (281 vs 296 tok/s at 32k), so it
+stays off. It is kept as an experiment because the GK = 8 inner loop halved attention time at 16k before the skip.
+Finding the GK = 8 problem is the next attention lever.
+
+`STRATA_VK_SPV_DIR=<dir>` loads `<dir>/<kernel>.spv` instead of the built-in module, so a shader variant can be tried
+without a rebuild.
+
+### Not changed, worth trying
+
+- **`--chunk 4096`**, measured with the tile skip: 4k 394 → 439 tok/s, 32k 296 → 321 tok/s (+8-11%). The expert GEMM
+  tiles hold 128 positions, and at chunk 2048 an expert averages ~64, so its weights are decoded for half-empty tiles.
+  The live server's 2048 is presumably for interleaving `--parallel` slots, and a bigger chunk doubles the prefill
+  scratch (611 MB at 2048), so this is a trade-off for Ed. 64k at 4096 was not measured.
+- **The attention budget**: with the skip, a slice at depth does much less work, so `STRATA_VK_ATTN_BUDGET=8388608`
+  (chosen when a cold prefill lost the Metal device at ~33k with the full sweep) now leaves more headroom than it did.
+  Raising it was not tried, since a device loss is the failure mode.
+- **The GEMM**: once attention is fixed, ~450-465 tok/s is the ceiling. The earlier note still stands: `gemm_f_dp`
+  runs at ~35% of FMA peak. A register-blocked SIMT tile (8×8 outputs per thread, vec4 shared loads) is the non-Metal
+  route, but it was not attempted here.
