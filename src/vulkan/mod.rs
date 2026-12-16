@@ -124,8 +124,9 @@ const SPV: &[(&str, &[u8])] = &[
 
 /// The device, a scratch buffer of XQ bytes for x quantized by `quant_xq` when an op does that itself, the IQ lookup
 /// tables (`iq_tables`), the growable q8 rows for `gemmi` prefill, a fixed q8 buffer for `<= TMAX` graphed forwards,
-/// and the split-K slices of batched-decode GEMMs (`SPLIT_SCR` bytes, made at first use).
-pub struct Vk(Arc<Inner>, Buf, Buf, Mutex<(Buf, Option<[u64; 4]>)>, Mutex<(Buf, Option<[u64; 4]>)>, std::sync::OnceLock<Buf>);
+/// the split-K slices of batched-decode GEMMs (`SPLIT_SCR` bytes, made at first use), and the split partials of decode
+/// attention at more than ATT_SPLITS splits (`att_splits`; bytes, made at first use).
+pub struct Vk(Arc<Inner>, Buf, Buf, Mutex<(Buf, Option<[u64; 4]>)>, Mutex<(Buf, Option<[u64; 4]>)>, std::sync::OnceLock<Buf>, std::sync::OnceLock<(Buf, usize)>);
 
 /// Split-K scratch of a batched GEMM: ks * nd * rows floats, ks chosen so ks * workgroups <= SPLIT_WG (so it fits:
 /// rows <= 64 g0 and nd <= 64 g1). 224, 448 and 896 measured alike at 16 rows; 448 was best at 64.
@@ -659,6 +660,7 @@ impl Vk {
             Mutex::new((Buf::new(0, 0, ()), None)),
             Mutex::new((Buf::new(0, 0, ()), None)),
             Default::default(),
+            Default::default(),
         );
         v.1 = v.buf(XQ, DEVICE)?.0;
         v.4.lock().unwrap().0 = v.alloc(1 << 20)?;
@@ -1073,13 +1075,24 @@ impl Vk {
     /// writes out quantized into xq when not null).
     fn attn(&self, q: u64, kc: u64, vc: u64, qg: u64, out: u64, part: u64, step: u64, nh: usize, nkv: usize, hd: usize, scale: f32, gq_min: i32, nt: usize, xq: u64, sel: u64, sst: usize, sink: u64, win: usize, kvt: u64, splits: usize) -> anyhow::Result<()> {
         ensure!([64, 128, 256, 512].contains(&hd), "attention head_dim {hd} unsupported (64, 128, 256 or 512)");
-        let (per, pz) = ((hd / 32) as u32, (nh * splits * (hd + 2)) as u32);  // splits: of attn_decode_gqa
-        if self.0.llama != 0 {  // one head per workgroup, merged as the attn_decode splits (empty ones weigh 0)
+        if self.0.llama != 0 {
+            let pz = (nh * splits * (hd + 2)) as u32;  // one head per workgroup, merged as the attn_decode splits (empty ones weigh 0)
             self.run("attn_decode_llama", &[0, hd as u32], [nh * nt, ATT_SPLITS_1, 1], &[&q, &kc, &vc, &part, &step, &sel, &(sst as u32), &(nh as u32), &(nkv as u32), &scale, &pz, &(nt as u32), &(win as i32)])?;
             return self.run("attn_merge", &[], [nh, 1, nt], &[&part, &qg, &out, &step, &(hd as u32), &(ATT_SPLITS as u32), &(ATT_SPLITS_1 as u32), &i32::MAX, &0u64, &sink]);
         }
         // gqa1: the one-head-per-block kernel at every position, the one tested clean on that driver.
         let gq_min = if self.0.gqa1 { i32::MAX } else { gq_min };
+        // More splits (att_splits): decode tokens (nt <= 4, the caller's splits, no per-row caches) into the backend's own
+        // partials buffer, sized at first use for 4 tokens of this model.
+        let (splits, part) = match att_splits(self.0.apple) {
+            n if n > splits && splits == ATT_SPLITS && nt <= 4 && kvt == 0 && gq_min != i32::MAX => {
+                let need = 4 * nh * n * (hd + 2) * 4;
+                let (b, cap) = self.6.get_or_init(|| (self.alloc(need).expect("attention partials"), need));
+                if nt * nh * n * (hd + 2) * 4 <= *cap { (n, b.addr()) } else { (splits, part) }
+            }
+            _ => (splits, part),
+        };
+        let (per, pz) = ((hd / 32) as u32, (nh * splits * (hd + 2)) as u32);  // splits: of attn_decode_gqa
         let g = [8, 4, 2, 1].into_iter().find(|&g| (nh / nkv) % g == 0 && g * hd <= 2048).unwrap();
         let args: [&dyn Arg; 15] = [&q, &kc, &vc, &part, &step, &sel, &(sst as u32), &(nh as u32), &(nkv as u32), &scale, &gq_min, &pz, &(nt as u32), &(win as i32), &kvt];
         // gq_min i32::MAX or 0 fixes the regime, so the dispatch that would exit at once is skipped.
@@ -1223,6 +1236,16 @@ fn hc_fuse() -> bool {
 fn moe_g() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("STRATA_VK_MOE_G").ok().as_deref() == Some("1"))
+}
+
+/// Apple GPUs, opt-in: STRATA_VK_ATT_SPLITS=64 (or 128, up to 256) splits a decode token's attention positions over
+/// that many workgroups a KV head in place of ATT_SPLITS (32): at ~2k QSA cells the 64 workgroups of 32 splits leave
+/// most of the GPU idle. The split partials go to a buffer of the backend's own. Not bit-identical: attn_merge adds
+/// more, shorter partial sums.
+fn att_splits(apple: bool) -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let n = *N.get_or_init(|| std::env::var("STRATA_VK_ATT_SPLITS").ok().and_then(|v| v.parse().ok()).filter(|&n: &usize| (ATT_SPLITS..=256).contains(&n)).unwrap_or(ATT_SPLITS));
+    if apple { n } else { ATT_SPLITS }
 }
 
 fn moe_g_fuse() -> bool {
@@ -1380,6 +1403,7 @@ impl Backend for Vk {
             self.2.clone(),
             Mutex::new((Buf::new(0, 0, ()), None)),
             Mutex::new((Buf::new(0, 0, ()), None)),
+            Default::default(),
             Default::default(),
         );
         v.4.lock().unwrap().0 = v.alloc(1 << 20)?;
