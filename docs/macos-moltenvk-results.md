@@ -504,4 +504,108 @@ without a rebuild.
   Raising it was not tried, since a device loss is the failure mode.
 - **The GEMM**: once attention is fixed, ~450-465 tok/s is the ceiling. The earlier note still stands: `gemm_f_dp`
   runs at ~35% of FMA peak. A register-blocked SIMT tile (8×8 outputs per thread, vec4 shared loads) is the non-Metal
-  route, but it was not attempted here.
+  route, but it was not attempted here. (Done in round 2, below: another layout, not bigger blocks.)
+
+## Round 2 (16 Dec): tile2 is not broken, and a faster f16 GEMM
+
+Same setup as above, except `--chunk 4096` (the live server's setting since 3905bae) and every `bench` run starting
+with a 1k warm-up prompt (the first prompt of a process pays for pipeline creation and paging the weights in).
+`bench --pp 1024,4096,16384,32768,65536 --tg 4 --reps 1 --prompt-file <docs + README>`, one process at a time.
+
+| Prompt | 3905bae | `gemm_f_dp2` (78705c8, default) | + `STRATA_VK_TILE2=1` (GK 8) | + tile2 GK 16 | tile2 GK 8 with `gemm_f_dp` |
+|---:|---:|---:|---:|---:|---:|
+| 4k | 444 tok/s | 494 (+11%) | **554 (+25%)** | 547 | 492 |
+| 16k | 364 | 396 (+9%) | **496 (+36%)** | 462 | 444 |
+| 32k | 320 | 345 (+8%) | **459 (+43%)** | 421 | 417 |
+| 64k | 276 | 296 (+7%) | **413 (+50%)** | 373 | 379 |
+
+Time to first token at 64k: 237 s (3905bae), 221 s (`gemm_f_dp2`), 159 s (both). The live server runs 8887870
+(`gemm_f_dp2`, tile2 off) since 16 Dec 15:42.
+
+### tile2: the "garbage" does not reproduce
+
+`attn_prefill_tile2` at GK 8 and 16 was logged above as turning real prompts into garbage. With the committed
+source it does not, in anything tried:
+- `generate` (greedy) at 3.8k, 15k and 29k tokens, `--chunk` 1024, 2048 and 4096: coherent answers that agree with
+  the old kernel's for the first several words, then word differently ("explains which backend to use" for "explains
+  how to choose between Vulkan and HIP").
+- `serve --parallel 4` (the live settings) with three concurrent 24-29k-token chats: all coherent; the first is
+  word for word the old kernel's answer.
+- GK 32 differs from the old kernel in the same way (it was the "coherent" control).
+
+To tell rounding from a bug, `score` teacher-forced 256 tokens of real text after a 16,000-token prompt and compared
+each run's argmax and top-5 log-probabilities with the old kernel's:
+
+| Kernel | Argmax agreement | Mean \|Δ log p\| of the top token | Max |
+|---|---:|---:|---:|
+| `attn_prefill_tile` again | 256 / 256 | 0 | 0 |
+| tile2 GK 8 | 249 / 256 | 0.018 | 0.22 |
+| tile2 GK 16 | 253 / 256 | 0.018 | 0.19 |
+| tile2 GK 32 | 252 / 256 | 0.018 | 0.26 |
+| `attn_prefill_tile` with its 8-term score sum in reverse order | 247 / 256 | 0.021 | 0.38 |
+
+The old kernel is deterministic, and reversing the order of 8 f32 additions in it moves the model as far as tile2
+does. A 1e-6 change in attention output reaches the logits this strongly because expert routing is a hard top-8
+choice: a near-tie flips and the token takes other experts. So tile2's drift is ordinary f32 reordering, and the
+earlier garbage was probably an intermediate version of the shader (for instance one whose softmax sum counted
+duplicate lanes when GK < 32) rather than the committed one. It cannot be proven now.
+
+What this means for "byte-identical": no kernel that sums in another order can be, so tile2 will never pass that
+test against `attn_prefill_tile`. It passes the next best one (as close to the old kernel as the old kernel is to a
+trivially reordered copy of itself). GK 8 is now the default step (fastest; GK 16 is slower at every depth), but
+tile2 stays opt-in, and turning it on in the live server is Ed's call: `export STRATA_VK_TILE2=1` in
+`run-rustingstrata.sh`.
+
+### GEMM: where the non-attention floor goes
+
+`STRATA_VK_PROF` timestamps are useless here (MoltenVK stamps every dispatch in an encoder with the same time), so
+each kernel class was costed by running it twice (`STRATA_VK_DUP`, outputs unchanged) in a 4k prefill:
+
+| Kernel class (`gemm_f_dp`) | ms per token | MACs per token | Achieved |
+|---|---:|---:|---:|
+| all GEMMs | 1.36 (61% of 2.25) | 2.9 G | 4.3 TFLOP/s |
+| Q8_0 (shared experts, attention / DeltaNet projections, hyper-connections) | 0.67 | 1.75 G | 5.2 TFLOP/s |
+| IQ3_S experts | 0.33 | 0.40 G | 2.5 TFLOP/s |
+| Q4_K experts | 0.20 | 0.41 G | 4.2 TFLOP/s |
+| IQ4_XS experts | 0.15 | 0.27 G | 3.7 TFLOP/s |
+| BF16 | ~0 | 0.04 G | |
+| attention (4k) | 0.40 | | |
+| DeltaNet | 0.31 | | |
+
+The M2 Max's FP32 peak is about 13.6 TFLOP/s (38 cores × 128 lanes × 2 × 1.4 GHz). A dense Q8_0 2048 × 2048 GEMM
+at 4096 positions (`tests/vulkan_gemm2.rs`, `--ignored`) runs at 5.6 TFLOP/s whatever the weight type, so the cost
+is the inner loop (shared-memory reads, unpacks, FMAs), not the dequantization. The expert GEMMs do worse because
+their tiles are part full and IQ3_S decodes slowly.
+
+`gemm_f_dp2` keeps every output's arithmetic and changes only the layout: an invocation owns 4 consecutive
+positions × 8 consecutive weight rows, and the shared tiles are k-pair major, so it reads two runs of adjacent words
+instead of 12 scattered ones. Outputs are equal bit for bit (test), and the 29k-token greedy generation is
+byte-identical to 3905bae's. 5.6 → 6.2 TFLOP/s on the dense test, +7-11% on prefill.
+
+Tried and dropped (TFLOP/s on the same test):
+
+| Variant | Q8_0 2048² | Why |
+|---|---:|---|
+| `gemm_f_dp` | 5.6 | baseline |
+| 128 × 128 tile, 8 × 8 outputs an invocation | 3.9 | registers: occupancy collapses |
+| 8 positions × 4 rows, tiles declared `uvec4` | 3.7 | MoltenVK's component writes / vector reads of shared `uvec4` are slow |
+| same, scalar `uint` tiles | 6.0 | |
+| **4 positions × 8 rows, scalar tiles (`gemm_f_dp2`)** | **6.2** | |
+| same, k loop unrolled | 6.0 | |
+| f32 shared tiles (no unpacks), K steps of 32 | 4.1 | shared bandwidth doubles |
+| `gemm_f_dp2` with K steps of 32 (13 KB of tiles, room for two workgroups a core) | 6.2 | no gain: shared memory is not what limits occupancy |
+
+### GEMM headroom
+
+- **SIMT through MoltenVK**: ~45% of peak now. A well-blocked SIMT GEMM on Apple GPUs gets 70-80%, but every
+  variant with more registers per invocation lost occupancy here, and halving the shared tiles gained nothing.
+  Perhaps another 1.2-1.3× on the GEMMs with more work (double-buffered tiles, f16 products where the numerics
+  allow, which would end bit-identity), worth ~+10% on prefill. Not attempted.
+- **The real lever is the matrix hardware** (`simdgroup_matrix`), which MoltenVK does not expose (no
+  `VK_KHR_cooperative_matrix` in 1.4.2). Ed's MLX build of the same model (`qwen4-35b-a3b-oq4e-mtp`, 4-bit, Metal)
+  is the in-house reference. Through `omlx serve` (4-bit MLX weights, so not the same quant; first request
+  excluded as warm-up) it prefills 868 tok/s at 4k and 818 at 15k: 1.76× / 2.1× this backend with `gemm_f_dp2`,
+  1.6× with tile2 as well. That gap is roughly what the matrix hardware is worth here; closing it needs a native
+  Metal GEMM or MoltenVK support for cooperative matrices.
+- **Expert tiles**: IQ3_S experts run at half the dense rate. Larger chunks fill the tiles better (`--chunk 4096`
+  already does), and a cheaper IQ3_S decode path (grid lookups once per tile, not per value) would help them.
