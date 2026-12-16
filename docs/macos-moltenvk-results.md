@@ -609,3 +609,96 @@ Tried and dropped (TFLOP/s on the same test):
   Metal GEMM or MoltenVK support for cooperative matrices.
 - **Expert tiles**: IQ3_S experts run at half the dense rate. Larger chunks fill the tiles better (`--chunk 4096`
   already does), and a cheaper IQ3_S decode path (grid lookups once per tile, not per value) would help them.
+
+## Decode round (branch `decode-perf`, 16 Dec)
+
+Goal: faster single-stream decode for the Mac's background compaction summaries (10-12k generated tokens after a
+long prompt), without changing greedy output. Baseline is the live build 8887870 (`STRATA_VK_TILE2=1`, k8v4,
+`--parallel 1 --mtp 1`).
+
+### Benchmark
+
+`generate`, a 24,642-token prompt (corpus text plus "write a detailed summary", Qwen chat template), 2000 greedy
+tokens, `--ctx 32768 --chunk 4096`. Each run waited for the GPU to be idle (the live server shares it) and was
+checked for live-server activity during the run. The output of every row below is byte-identical to the baseline's
+(2000 tokens; `--mtp 1` output equals `--mtp 0` output).
+
+| Build | `--mtp 0` | `--mtp 1` (accepted) |
+|---|---:|---:|
+| 8887870 (live) | 29.7, 30.6 tok/s | 35.9, 35.9 tok/s (91.2%) |
+| `decode-perf` 29a3cb3 (dispatch fusions) | 32.1 tok/s | 37.5 tok/s |
+| `decode-perf` 81b9fcb (+ swiglu_q2, moe_route, qsa_select) | 33.1, 34.5 tok/s (+11-13%) | 37.9 tok/s (+6%) |
+
+Two runs where two are given (the second pair back to back). One more 81b9fcb `--mtp 1` run gave 31.8 tok/s with its
+prefill also a quarter slow (300 against 405-470 tok/s): something else was on the GPU, and the rerun is the row.
+A 10k-token summary goes from about 4.6 min to 4.4 min with `--mtp 1` (4.8-5.0 min with `--mtp 0`). MTP still wins,
+by less than before (+10% over `--mtp 0`, from +17-21%), because a verify of two costs 1.5 tokens.
+
+For reference, Ed's MLX build of the same model (4-bit, MTP, omlx) decoded at 59-70 tok/s on this Mac in its logs.
+
+### Where a token goes
+
+Skip A/B (`STRATA_VK_SKIP`, the decode-profile method of section 9 of metal-backend-feasibility.md) on the fused build,
+3k-token prompt, median over 120 tokens. A token of one is a `--mtp 0` step; a verify of two is the `--mtp 1` verify
+(`STRATA_MTP_ADAPT=0`, so every step drafts one).
+
+| Class | 1 token | verify of 2 |
+|---|---:|---:|
+| whole step | 29.4 ms | 44.9 ms |
+| `gemv_g` Q8_0 (362 dispatches) | 8.3 | 10.6 |
+| MoE experts (`moe_gemv_q` gate/up, down) | 7.3 | 15.9 |
+| attention + QSA (10 layers) | 3.5 | 6.9 |
+| Q6_K output | 2.1 | |
+| DeltaNet | 1.2 | 2.3 |
+| `moe_route` (40 single-workgroup dispatches) | 1.0 | |
+| rms_norm, hc_mix, hc_write, swiglu_q (≈400 dispatches) | 1.1 | 3.4 |
+| everything skipped (host + MoltenVK floor) | 0.44 | 0.45 |
+
+- The host is not the problem: `step_prof` puts 99.7% of a step in the GPU wait, and a step with every dispatch
+  skipped takes 0.44 ms.
+- After the fusions the small kernels cost little (≈2-5 µs each). The time is in a few kernel classes.
+- **MTP**: a verify of two tokens costs 1.53× a token, not ~1.1×, and the draft head adds 5-8 ms a step (one MoE
+  layer plus the vocabulary head, a submit of its own). Of the verify's extra 15 ms, 8.6 is the experts (two tokens
+  pick up to 16 experts, and `moe_gemv_q`'s dedup path, `MAX_NM` 4, runs one row a subgroup), 3.4 attention, 2.3
+  the small kernels and 2.3 Q8_0.
+- Decode attention is latency-bound: at 2048+ positions it is 64 workgroups (2 KV heads × 32 splits, 8 query heads a
+  workgroup) for ~2k QSA cells, ~300 µs a layer. The one-head kernel (`STRATA_ATT_GQA_MIN` above the context) is slower.
+
+### What changed (all the same arithmetic, on by default on Apple, `STRATA_VK_HC_FUSE=0` turns the fusions off)
+
+1538 → 1005 dispatches a decode token:
+- `rms_norm_streams`: the 4 hyper-connection stream norms in one dispatch (gamma by row, push constant `wm`).
+- `gemvq2_silu_n`: `hc_silu` as the epilogue of the hc down/inject `gemv_g`, for any token count.
+- `hc_mix_q`: `hc_mix` quantizes its 256 values in the same workgroup (quant_xq's `quant_x` call).
+- Two float matrices of a `gemvq2` in one `gemv_f` dispatch (router + shared gate, QSA projections).
+- `batch_overlaps()` is false on Apple: MoltenVK's serial encoders never overlapped a batch, so the HIP pairings apply
+  (qkv + gate in one `gemv_g`; both SwiGLUs in one `swiglu_q` dispatch via the new Vulkan `swiglu_q2`).
+Two serial loops removed:
+- `moe_route`: the top-k over 256 experts with the whole workgroup (exact ranks, the softmax sum in topk's order).
+- `qsa_select`: the radix-select bin found by a workgroup scan instead of one invocation walking 255 bins.
+
+### Tried and dropped
+
+- `hc_write` fused into the stream norms (one dispatch fewer per hc read): output changes from the first token, with
+  explicit fma, forced non-contraction and a per-element factor alike. Not understood; not kept.
+- An IQ3_S fast path in `qw_sb` (one coalesced word load a lane plus shuffles, as Q3_K / IQ3_XXS have): identical
+  output but 0.8 ms a token slower; the shuffles cost more than the byte loads saved.
+- The one-head decode attention at every position (`STRATA_ATT_GQA_MIN=100000000`): 1 ms a token slower.
+
+### Cutover
+
+Not done. The state files carry the build (`state_file::Header::build`), and both servers (Mac and Linux, both
+8887870 today) refuse states from another commit unless `STRATA_STATE_ANY_BUILD=1`. Cutting the Mac over alone would
+break the Linux ↔ Mac slot handoffs the compactor depends on. Either run the same `decode-perf` commit on the Linux
+box (its HIP path is unchanged by this branch: the Vulkan changes and one default-false trait method), or set
+`STRATA_STATE_ANY_BUILD=1` on both (the state layout is unchanged).
+
+### Next levers
+
+1. **MoE experts** (7.3 ms a token, 15.9 ms a verify of two): ggml-style mat-vec for IQ3_S / IQ4_XS / Q4_K with f32 x,
+   as `gemv_g` did for the dense types. Not bit-identical (f32 x, other sum order), so opt-in with a drift report. The
+   verify of two is where MTP's gain goes; a two-token path that reads each expert once and keeps both tokens'
+   sums in registers would help even within the int8 kernels.
+2. **Decode attention** (3.5 / 6.9 ms): more parallelism for ~2k QSA cells (more splits, or a split per cell block)
+   changes the merge order, so opt-in.
+3. **Q8_0 dense** (8.3 ms, ≈225 GB/s): most of the 362 dispatches are 1-2 MB matrices, latency-bound.
