@@ -98,6 +98,8 @@ const SPV: &[(&str, &[u8])] = &[
     ("moe_combine_seq", include_bytes!("spv/moe_combine_seq.spv")),
     ("moe_gemv_f", include_bytes!("spv/moe_gemv_f.spv")),
     ("moe_gemv_q", include_bytes!("spv/moe_gemv_q.spv")),
+    ("moe_gemv_g", include_bytes!("spv/moe_gemv_g.spv")),
+    ("moe_down_g", include_bytes!("spv/moe_down_g.spv")),
     ("moe_route", include_bytes!("spv/moe_route.spv")),
     ("norm_gate", include_bytes!("spv/norm_gate.spv")),
     ("ple_conv", include_bytes!("spv/ple_conv.spv")),
@@ -1027,7 +1029,7 @@ pub(crate) static VK_KCOUNT: std::sync::LazyLock<Mutex<std::collections::HashMap
 
 /// Spike (decode profile): a kernel's label, its name plus the weight type for the weight kernels ("gemv_q:Q4_K").
 fn klabel(name: &str, spec: &[u32]) -> String {
-    let weight = matches!(name, "gemv_q" | "gemv_g" | "gemv_qf" | "gemv_f" | "moe_gemv_q" | "moe_gemv_f" | "moe_down_combine" | "dequant" | "gemm_f" | "gemm_f_dp" | "gemm_f_dp2" | "gemmi_dp");
+    let weight = matches!(name, "gemv_q" | "gemv_g" | "gemv_qf" | "gemv_f" | "moe_gemv_q" | "moe_gemv_g" | "moe_down_g" | "moe_gemv_f" | "moe_down_combine" | "dequant" | "gemm_f" | "gemm_f_dp" | "gemm_f_dp2" | "gemmi_dp");
     match spec.get(1).and_then(|&id| GgmlType::from_u32(id).ok()) {
         Some(t) if weight => format!("{name}:{}", t.name()),
         _ => name.to_string(),
@@ -1211,6 +1213,21 @@ impl State {
 fn hc_fuse() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("STRATA_VK_HC_FUSE").ok().as_deref() != Some("0"))
+}
+
+/// Apple GPUs, opt-in: STRATA_VK_MOE_G=1 runs the decode expert GEMVs of IQ3_S, IQ4_XS and Q4_K (gate/up and down, up to 4
+/// tokens) through moe_gemv_g, with f32 x and ggml-metal's mapping, in place of moe_gemv_q / moe_down_combine. Not
+/// bit-identical: x is not rounded to int8 and the sums run in another order. STRATA_VK_MOE_G_WG (64, 128 or 256) sets
+/// its workgroup size. One token's down experts and their combine run as one dispatch (moe_down_g, the same result as
+/// moe_gemv_g + moe_combine) when no expert is on the CPU; STRATA_VK_MOE_G_FUSE=0 keeps the two.
+fn moe_g() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("STRATA_VK_MOE_G").ok().as_deref() == Some("1"))
+}
+
+fn moe_g_fuse() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("STRATA_VK_MOE_G_FUSE").ok().as_deref() != Some("0"))
 }
 
 fn gemm2(apple: bool) -> bool {
@@ -2151,7 +2168,13 @@ impl Backend for Vk {
     }
     fn moe_down_combine(&self, ty: GgmlType, rows: usize, cols: usize, w: u64, stride: usize, slots: u64, k: usize, h: u64, ye: u64, xq: u64,
                         x: u64, wh: u64, sh: u64, sg: u64, mb: u64, y_off: usize, step: u64, t: usize) -> anyhow::Result<()> {
-        if t > 1 || xq == 0 || cols % 256 != 0 || k > 32 {  // t > 1 deduplicates shared experts across tokens in moe_gemv
+        if let Some((spec, rps)) = self.moe_g_spec(ty, cols, 1, h).filter(|_| t == 1 && mb == 0 && k <= 32 && moe_g_fuse()) {
+            // moe_down_g: k subgroups a workgroup (constant 7), one per slot.
+            let spec = [&spec[..7], &[32 * k as u32], &spec[8..]].concat();
+            return self.run("moe_down_g", &spec, [rows.div_ceil(rps), t, 1], &[&w, &slots, &h, &x, &wh, &sh, &sg, &(stride as u64),
+                &(rows as u32), &(cols as u32), &(k as u32)]);
+        }
+        if t > 1 || xq == 0 || cols % 256 != 0 || k > 32 || self.moe_g_spec(ty, cols, t, h).is_some() {  // t > 1 deduplicates shared experts across tokens in moe_gemv
             self.moe_gemv_nm(ty, rows, cols, w, stride, slots, t * k, h, cols, 1, ye, None, xq, t)?;
             return self.moe_combine(x, ye, wh, k, sh, sg, mb, y_off, step, slots, rows, t);
         }
@@ -2165,10 +2188,45 @@ impl Backend for Vk {
 }
 
 impl Vk {
+    /// moe_gemv_g's specialization constants (5 NT, 6 QS, 7 workgroup size, 8 R) and rows a subgroup, when it takes this
+    /// expert GEMV (`moe_g`): `ntok` tokens (slots of one expert a workgroup takes), x in f32.
+    fn moe_g_spec(&self, ty: GgmlType, cols: usize, ntok: usize, x: u64) -> Option<(Vec<u32>, usize)> {
+        if !self.0.apple || !moe_g() || x == 0 || cols % 256 != 0 || ntok > 4 { return None }
+        // Every slot reads its own expert, also in a verify of two: on the M2 Max a step of two took 34.8 ms that way and
+        // 39.6 ms with the slots of an expert shared in one workgroup (NT 2, STRATA_VK_MOE_G_DEDUP=1), which costs
+        // registers the single-token path does not pay. One token's sums are then the same in a verify as in a step.
+        static DEDUP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let ntok = if *DEDUP.get_or_init(|| std::env::var("STRATA_VK_MOE_G_DEDUP").ok().as_deref() == Some("1")) { ntok } else { 1 };
+        // Rows a subgroup, measured on the M2 Max (3k context, step medians): one token 4 / 2 / 2 (IQ3_S / IQ4_XS / Q4_K),
+        // the verify of two 8 / 4 / 4 (39.1 ms a step against 40.5).
+        let r = match (ty, ntok > 1) {
+            (GgmlType::IQ3S, false) => 4, (GgmlType::IQ4XS | GgmlType::Q4K, false) => 2,
+            (GgmlType::IQ3S, true) => 8, (GgmlType::IQ4XS | GgmlType::Q4K, true) => 4, _ => return None,
+        };
+        // STRATA_VK_MOE_G_R=<IQ3_S>,<IQ4_XS>,<Q4_K>: rows a subgroup (1 to 8), for tuning.
+        static RS: std::sync::OnceLock<Option<Vec<usize>>> = std::sync::OnceLock::new();
+        let rs = RS.get_or_init(|| std::env::var("STRATA_VK_MOE_G_R").ok().map(|v| v.split(',').filter_map(|x| x.parse().ok()).collect()));
+        let r = match (rs, ty) {
+            (Some(v), GgmlType::IQ3S) if v.len() == 3 => v[0], (Some(v), GgmlType::IQ4XS) if v.len() == 3 => v[1], (Some(v), GgmlType::Q4K) if v.len() == 3 => v[2], _ => r,
+        }.clamp(1, 8);
+        let nb = cols / 256;
+        let qs = if ty != GgmlType::Q4K || nb >= 4 { 4 } else if nb >= 2 { 2 } else { 1 };
+        let nt = match ntok { 0 | 1 => 1, 2 => 2, _ => 4 };
+        static WG: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+        let wg = *WG.get_or_init(|| std::env::var("STRATA_VK_MOE_G_WG").ok().and_then(|v| v.parse().ok()).filter(|w| [32, 64, 128, 256].contains(w)).unwrap_or(64));
+        let g = if ty == GgmlType::Q4K { 4 / qs } else { 1 };
+        Some(([&self.wspec(ty)[..], &[nt, qs as u32, wg, r as u32]].concat(), r * g))
+    }
+
     fn moe_gemv_nm(&self, ty: GgmlType, rows: usize, cols: usize, w: u64, stride: usize, ids: u64, k: usize, x: u64, x_stride: usize, xg: usize, y: u64, pair: Option<(i64, i64)>, xq: u64, max_dup: usize) -> anyhow::Result<()> {
         ensure!(xg > 0 && k % xg == 0, "moe_gemv: {k} slots in groups of {xg}");
         let (nc, ws, ntok) = (gemv_cols(self.0.llama, ty, cols)?, self.wspec(ty), k / xg);
         let (w2, y2) = pair.unwrap_or((0, 0));
+        if let Some((spec, rps)) = self.moe_g_spec(ty, cols, max_dup.max(1), x) {
+            let z = if pair.is_some() { 2 } else { 1 };
+            return self.run("moe_gemv_g", &spec, [rows.div_ceil(rps * spec[7] as usize / 32), k, z], &[&w, &ids, &x, &y, &(stride as u64), &(w2 as u64), &(y2 as u64),
+                &(rows as u32), &(cols as u32), &(x_stride as u32), &(xg as u32), &(k as u32)]);
+        }
         if ty.float_x() {
             let z = if pair.is_some() { 2 } else { 1 };
             return self.run("moe_gemv_f", &ws, [rows, k, z], &[&w, &ids, &x, &y, &(stride as u64), &(w2 as u64), &(y2 as u64),

@@ -1,0 +1,52 @@
+#version 460
+// Apple GPU decode expert GEMV (Vk::moe_g, opt-in STRATA_VK_MOE_G=1): moe_gemv_q's job with gemv_g's approach, x in
+// f32 and llama.cpp ggml-metal's work mapping (mul_mv.metal kernel_mul_mv_{iq3_s,iq4_xs,q4_K}_f32_impl, MIT, ggml
+// authors): R rows a subgroup, each lane a wide run of a block, several blocks in flight.
+// Not bit-identical to moe_gemv_q: x is not rounded to int8 and the sums run in another order.
+// Workgroup (x: row block, y: slot k, z: matrix). Slot k multiplies expert ids[k] (skipped when negative; weights at
+// w + ids[k] * stride, z = 1: + w2) by token k / xg of x (rows xs floats apart) into y + k * rows (z = 1: + y2 bytes).
+// With NT > 1 a slot whose expert a lower slot also has returns, and the lowest slot of an expert does all of that
+// expert's slots (up to NT, one per token) from a single read of its weights: the MTP verify of two tokens.
+layout(local_size_x_id = 7) in;
+#include "common.glsl"
+#include "tables.glsl"
+layout(push_constant) uniform P { U16 w; I32 ids; F32 x; F32 y; uint64_t stride; uint64_t w2; uint64_t y2;
+                                  uint rows; uint cols; uint xs; uint xg; uint nslots; } p;
+#include "moe_g.glsl"
+
+void main() {
+    uint k = gl_WorkGroupID.y, lane = gl_SubgroupInvocationID, sgid = gl_SubgroupID;
+    int e = p.ids.v[k];
+    if (e < 0) return;  // the whole workgroup
+    uint sl[NT]; uint nm = 1;
+    sl[0] = k;
+    [[unroll]] for (uint u = 1; u < NT; u++) sl[u] = k;
+    if (NT > 1) {
+        for (uint j = 0; j < p.nslots; j++) {
+            if (j == k || p.ids.v[j] != e) continue;
+            if (j < k) return;  // a lower slot does this expert (uniform: the whole workgroup)
+            if (nm < NT) { [[unroll]] for (uint u = 1; u < NT; u++) if (u == nm) sl[u] = j; nm++; }
+        }
+    }
+    load_g_tables();
+    uint row0 = (gl_WorkGroupID.x * NSG + sgid) * RS;
+    if (row0 >= p.rows) return;
+    uint rowb = g_rowb();
+    U16 w = U16(uint64_t(p.w) + uint64_t(e) * p.stride + gl_WorkGroupID.z * p.w2);
+    F32 y = F32(uint64_t(p.y) + gl_WorkGroupID.z * p.y2);
+    // Lane group rg (Q4_K with QS < 4; else the whole subgroup) takes rows row0 + rg * R .. + R.
+    uint rg = lane / (32 / G), rr0 = row0 + rg * R;
+    uint wr[R], xo[NT];
+    [[unroll]] for (uint r = 0; r < R; r++) wr[r] = min(rr0 + r, p.rows - 1) * rowb;  // past the end: not written
+    [[unroll]] for (uint u = 0; u < NT; u++) xo[u] = (sl[u] / p.xg) * p.xs;
+    float acc[R][NT];
+    [[unroll]] for (uint r = 0; r < R; r++) [[unroll]] for (uint t = 0; t < NT; t++) acc[r][t] = 0.0;
+    g_rows(w, wr, xo, nm, lane, acc);
+    bool first = lane % (32 / G) == 0;
+    [[unroll]] for (uint r = 0; r < R; r++) {
+        [[unroll]] for (uint t = 0; t < NT; t++) {
+            float v = group_sum(acc[r][t]);
+            if (first && rr0 + r < p.rows && t < nm) y.v[sl[t] * p.rows + rr0 + r] = v;
+        }
+    }
+}

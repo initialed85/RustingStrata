@@ -1,0 +1,46 @@
+#version 460
+// Apple GPU decode down experts and their combine in one dispatch (Vk::moe_g, opt-in STRATA_VK_MOE_G=1; fully resident
+// experts only: no CPU mailbox). moe_gemv_g (xg 1) of one token's k slots, then moe_combine of their rows: workgroup
+// (row block, token tk) of k subgroups, subgroup j slot tk * k + j, its sums in shared memory; invocation i then
+// combines row r0 + i as moe_combine does (same order, same operations, so the same result as moe_gemv_g + moe_combine).
+layout(local_size_x_id = 7) in;
+#include "common.glsl"
+#include "tables.glsl"
+layout(push_constant) uniform P { U16 w; I32 ids; F32 x; F32 out_; F32 wh; F32 sh; F32 sg; uint64_t stride; uint rows; uint cols; uint k; } p;
+#include "moe_g.glsl"
+
+shared float part[WG / 32 * RS];
+
+void main() {
+    uint tk = gl_WorkGroupID.y, j = gl_SubgroupID, lane = gl_SubgroupInvocationID, k = p.k, n = p.rows;
+    load_g_tables();
+    uint row0 = gl_WorkGroupID.x * RS, s = tk * k + j;
+    int e = j < k ? p.ids.v[s] : -1;
+    uint rg = lane / (32 / G), rr0 = row0 + rg * R;
+    if (e >= 0) {
+        U16 w = U16(uint64_t(p.w) + uint64_t(e) * p.stride);
+        uint rowb = g_rowb(), wr[R], xo[NT];
+        [[unroll]] for (uint r = 0; r < R; r++) wr[r] = min(rr0 + r, n - 1) * rowb;
+        [[unroll]] for (uint u = 0; u < NT; u++) xo[u] = s * p.cols;
+        float acc[R][NT];
+        [[unroll]] for (uint r = 0; r < R; r++) [[unroll]] for (uint t = 0; t < NT; t++) acc[r][t] = 0.0;
+        g_rows(w, wr, xo, 1u, lane, acc);
+        bool first = lane % (32 / G) == 0;
+        [[unroll]] for (uint r = 0; r < R; r++) {
+            float v = group_sum(acc[r][0]);
+            if (first) part[j * RS + rg * R + r] = v;
+        }
+    } else if (lane % (32 / G) == 0) {
+        [[unroll]] for (uint r = 0; r < R; r++) part[j * RS + rg * R + r] = 0.0;
+    }
+    barrier();
+    uint i = gl_LocalInvocationID.x, r = row0 + i;
+    if (i >= RS || r >= n) return;
+    precise float y = 0.0;
+    for (uint q = 0; q < k; q++) {
+        float wq = p.wh.v[tk * k + q];
+        if (wq != 0.0) y = fma(wq, part[q * RS + i], y);
+    }
+    if (uint64_t(p.sh) != 0) y = uint64_t(p.sg) != 0 ? fma(sigmoid(p.sg.v[tk]), p.sh.v[tk * n + r], y) : y + p.sh.v[tk * n + r];
+    p.out_.v[tk * n + r] += y;
+}
