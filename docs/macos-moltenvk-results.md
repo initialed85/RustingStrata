@@ -702,3 +702,33 @@ box (its HIP path is unchanged by this branch: the Vulkan changes and one defaul
 2. **Decode attention** (3.5 / 6.9 ms): more parallelism for ~2k QSA cells (more splits, or a split per cell block)
    changes the merge order, so opt-in.
 3. **Q8_0 dense** (8.3 ms, ≈225 GB/s): most of the 362 dispatches are 1-2 MB matrices, latency-bound.
+
+## Expert kernels round (branch `expert-kernels`, 17 Dec)
+
+`STRATA_VK_MOE_G=1` (Apple, off by default): the decode expert GEMVs of IQ3_S / IQ4_XS / Q4_K as `moe_gemv_g`, gemv_g's
+approach (f32 x, ggml-metal's mapping), and one token's down experts plus their combine as one dispatch (`moe_down_g`,
+the same result as `moe_gemv_g` + `moe_combine`). Against the CPU in f32 the new kernels are within 1e-6 (rel L2); the
+int8-x `moe_gemv_q` is at 3.5e-3, so the drift below is mostly the old kernel's rounding of x.
+
+Decode, 24,642-token prompt, 2000 greedy tokens, M2 Max, paired runs (tok/s):
+
+| | 38afa93 | 0b09914 + `STRATA_VK_MOE_G=1` |
+|---|---:|---:|
+| `--mtp 0` | 33.1, 33.9 | 38.3, 37.3 (+13%) |
+| `--mtp 1` | 37.1, 37.4 (91.2%) | 46.5, 47.5 (91.8%, +26%) |
+
+Step medians at 3k (dup A/B): a token 29.2 -> 25.8 ms, a verify of two 45.8 -> 34.8 ms; the experts 6.6 -> ~2.6 ms a token.
+Greedy `--mtp 1` output equals `--mtp 0` output (each slot reads its own expert in a verify; sharing an expert's slots
+in one workgroup, `STRATA_VK_MOE_G_DEDUP=1`, was slower: 39.6 ms).
+
+Drift, teacher-forced 256 tokens after a 16k prompt, against 38afa93:
+
+| | top-1 agree | mean / max top-1 \|dlogp\| | top-5 KL |
+|---|---:|---:|---:|
+| 38afa93 again | 256/256 | 0 / 0 | 0 |
+| 38afa93, super-block sums reversed (control) | 252/256 | 0.011 / 0.108 | 0.041 |
+| `STRATA_VK_MOE_G=1` (twice, identical) | 249/256 | 0.013 / 0.206 | 0.054 |
+
+`STRATA_VK_ATT_SPLITS=64 / 128` (decode attention over more workgroups, 9fd6a58): no gain at 25k (`--mtp 0` 35.8 / 36.7,
+`--mtp 1` 46.1 / 46.2 tok/s), so it stays off. Live (17 Dec, Ed): both boxes on 9fd6a58, the Mac with `STRATA_VK_MOE_G=1`.
+Next: Q8_0 dense GEMVs (~6 ms a token, 362 dispatches) and decode attention (~3 ms at 3k).
