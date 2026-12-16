@@ -12,17 +12,70 @@ layout(push_constant) uniform P { F32 p; I32 table; I32 ids; F32 wts; I32 slots;
 // missed) copied to the host-mapped mailbox, T stored in word 1, word 8 zeroed and the request flag (word 0) raised to step[1].
 // A null mb skips every mailbox store (`Backend::moe_mailbox_optional`: every expert is resident, nothing can miss).
 shared bool miss;
+// topk_wg: topk() with the whole workgroup on one token (n <= 256 logits, k <= n): invocation i takes logit i. The
+// softmax sum runs in subgroup 0 in topk's order (lane l adds values l, l + 32, .. then warp_sum), and the top k come
+// from each value's rank (larger key first, then lower index), the order topk's k rounds pick them in, so every id
+// and weight is the same float. One subgroup's 8 serial rounds were most of a 25 us dispatch on the M2.
+shared float s_e[256];
+shared uint s_key[256];
+shared float s_red[8];
+shared float s_sum;
+shared int s_id[32];
+shared float s_v[32];
+void topk_wg(F32 x, uint b, uint n, uint k, float extra_scale, uint sigmoid, out int id, out float w) {
+    uint i = gl_LocalInvocationID.x, lane = LANE;
+    float v = i < n ? x.v[b + i] : -1.0 / 0.0;
+    if (sigmoid != 0) {
+        v = fdiv(1.0, 1.0 + expf_(-v));
+    } else {
+        float m = warp_max(v);
+        if (lane == 0) s_red[WARP] = m;
+        barrier();
+        m = s_red[0];
+        for (uint g = 1; g < NWARPS; g++) m = max(m, s_red[g]);
+        if (i < n) v = expf_(v - m);
+        s_e[i] = v;
+        barrier();
+        if (WARP == 0) {
+            float s = 0.0;
+            for (uint r = 0; r < 16; r++) if (lane + 32 * r < n) s += s_e[lane + 32 * r];
+            s = warp_sum(s);
+            if (lane == 0) s_sum = s;
+        }
+        barrier();
+        v = fdiv(v, s_sum);
+    }
+    uint key = i < n ? floatBitsToUint(v) + 1 : 0;
+    s_key[i] = key;
+    barrier();
+    if (i < n) {
+        uint rank = 0;
+        for (uint j = 0; j < n; j++) { uint kj = s_key[j]; rank += (kj > key || (kj == key && j < i)) ? 1u : 0u; }
+        if (rank < k) { s_id[rank] = int(i); s_v[rank] = uintBitsToFloat(key - 1); }
+    }
+    barrier();
+    float sum = 0.0;
+    for (uint j = 0; j < k; j++) sum += s_v[j];
+    float scale = fdiv(1.0, max(sum, 6.103515625e-5));
+    if (extra_scale != 0.0) scale *= extra_scale;
+    id = i < k ? s_id[i] : 0;
+    w = i < k ? s_v[i] * scale : 0.0;
+    barrier();  // s_* are reused by the next token
+}
+
 void main() {
     uint lane = LANE, kt = p.k * p.T;
     bool mbx = uint64_t(p.mb) != 0;
     if (gl_LocalInvocationID.x == 0) miss = false;
     barrier();
-    for (uint t = WARP; t < p.T; t += ((gl_WorkGroupSize.x + 31u) / 32u)) {
+    bool wg = p.n <= 256u && p.k <= p.n && p.k <= 32u && gl_WorkGroupSize.x == 256u;
+    for (uint t = wg ? 0u : WARP; t < p.T; t += wg ? 1u : ((gl_WorkGroupSize.x + 31u) / 32u)) {
         int id;
         float w;
-        topk(p.p, t * p.n, p.n, p.k, p.extra_scale, lane, id, w, p.sigmoid);
-        if (lane < p.k) {
-            uint o = t * p.k + lane;
+        if (wg) topk_wg(p.p, t * p.n, p.n, p.k, p.extra_scale, p.sigmoid, id, w);
+        else topk(p.p, t * p.n, p.n, p.k, p.extra_scale, lane, id, w, p.sigmoid);
+        if (wg ? gl_LocalInvocationID.x < p.k : lane < p.k) {
+            uint o = t * p.k + (wg ? gl_LocalInvocationID.x : lane);
             int s = p.table.v[id];
             p.ids.v[o] = id; p.wts.v[o] = w; p.slots.v[o] = s; p.wh.v[o] = s >= 0 ? w : 0.0;
             if (mbx) { p.mb.v[32 + o] = uint(id); p.mb.v[32 + kt + o] = floatBitsToUint(w); p.mb.v[32 + 2 * kt + o] = uint(s); }

@@ -36,11 +36,12 @@ void main() {
             if ((u & hi) == thr) atomicAdd(hist[(u >> sh) & 255], 1);
         }
         barrier();
-        if (tid == 0) {
-            uint bin = 255;
-            for (; bin > 0 && kk > hist[bin]; bin--) kk -= hist[bin];
-            sthr = thr | bin << sh; skk = kk;
-        }
+        // The bin where the kk-th largest falls, from the suffix sums S(b) = hist[b] + .. + hist[255] (a workgroup scan of
+        // the bins in reverse): the largest b with S(b) >= kk, else 0, and kk less S(b + 1). Exactly what walking the
+        // bins down from 255 in one invocation gives (integer sums), without its up to 255 serial steps.
+        uint hb = tid < 256 ? hist[255 - tid] : 0, tot;
+        uint above = block_scan(hb, tot), sfx = above + hb;  // S(b + 1) and S(b) for b = 255 - tid
+        if (tid < 256 && ((sfx >= kk && above < kk) || (tid == 255 && sfx < kk))) { sthr = thr | (255 - tid) << sh; skk = kk - above; }
         barrier();
         thr = sthr; kk = skk; hi |= 255u << sh;
         barrier();
