@@ -7,6 +7,9 @@
 // w + ids[k] * stride, z = 1: + w2) by token k / xg of x (rows xs floats apart) into y + k * rows (z = 1: + y2 bytes).
 // With NT > 1 a slot whose expert a lower slot also has returns, and the lowest slot of an expert does all of that
 // expert's slots (up to NT, one per token) from a single read of its weights: the MTP verify of two tokens.
+// BM 1 (a verify): the grid is (row blocks x slots, 1, z) and workgroup x is block * nslots + slot, so every slot's
+// read of one row block runs back to back and a second slot of the same expert finds that block in the cache (oMLX's
+// verify window order). Each workgroup's sums are the same as with BM 0.
 layout(local_size_x_id = 7) in;
 #include "common.glsl"
 #include "tables.glsl"
@@ -15,7 +18,8 @@ layout(push_constant) uniform P { U16 w; I32 ids; F32 x; F32 y; uint64_t stride;
 #include "moe_g.glsl"
 
 void main() {
-    uint k = gl_WorkGroupID.y, lane = gl_SubgroupInvocationID, sgid = gl_SubgroupID;
+    uint k = BM != 0 ? gl_WorkGroupID.x % p.nslots : gl_WorkGroupID.y, blk = BM != 0 ? gl_WorkGroupID.x / p.nslots : gl_WorkGroupID.x;
+    uint lane = gl_SubgroupInvocationID, sgid = gl_SubgroupID;
     int e = p.ids.v[k];
     if (e < 0) return;  // the whole workgroup
     uint sl[NT]; uint nm = 1;
@@ -29,7 +33,7 @@ void main() {
         }
     }
     load_g_tables();
-    uint row0 = (gl_WorkGroupID.x * NSG + sgid) * RS;
+    uint row0 = (blk * NSG + sgid) * RS;
     if (row0 >= p.rows) return;
     uint rowb = g_rowb();
     U16 w = U16(uint64_t(p.w) + uint64_t(e) * p.stride + gl_WorkGroupID.z * p.w2);

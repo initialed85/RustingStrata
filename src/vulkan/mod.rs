@@ -1336,6 +1336,12 @@ fn hc_fuse() -> bool {
 /// bit-identical: x is not rounded to int8 and the sums run in another order. STRATA_VK_MOE_G_WG (64, 128 or 256) sets
 /// its workgroup size. One token's down experts and their combine run as one dispatch (moe_down_g, the same result as
 /// moe_gemv_g + moe_combine) when no expert is on the CPU; STRATA_VK_MOE_G_FUSE=0 keeps the two.
+/// moe_gemv_g in a verify: block-major workgroup order (STRATA_VK_MOE_G_BM=0 turns it off).
+fn moe_g_bm() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("STRATA_VK_MOE_G_BM").ok().as_deref() != Some("0"))
+}
+
 fn moe_g() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("STRATA_VK_MOE_G").ok().as_deref() == Some("1"))
@@ -2412,16 +2418,20 @@ impl Vk {
         static WG: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
         let wg = *WG.get_or_init(|| std::env::var("STRATA_VK_MOE_G_WG").ok().and_then(|v| v.parse().ok()).filter(|w| [32, 64, 128, 256].contains(w)).unwrap_or(64));
         let g = if ty == GgmlType::Q4K { 4 / qs } else { 1 };
-        Some(([&self.wspec(ty)[..], &[nt, qs as u32, wg, r as u32]].concat(), r * g))
+        Some(([&self.wspec(ty)[..], &[nt, qs as u32, wg, r as u32, 0]].concat(), r * g))
     }
 
     fn moe_gemv_nm(&self, ty: GgmlType, rows: usize, cols: usize, w: u64, stride: usize, ids: u64, k: usize, x: u64, x_stride: usize, xg: usize, y: u64, pair: Option<(i64, i64)>, xq: u64, max_dup: usize) -> anyhow::Result<()> {
         ensure!(xg > 0 && k % xg == 0, "moe_gemv: {k} slots in groups of {xg}");
         let (nc, ws, ntok) = (gemv_cols(self.0.llama, ty, cols)?, self.wspec(ty), k / xg);
         let (w2, y2) = pair.unwrap_or((0, 0));
-        if let Some((spec, rps)) = self.moe_g_spec(ty, cols, max_dup.max(1), x) {
+        if let Some((mut spec, rps)) = self.moe_g_spec(ty, cols, max_dup.max(1), x) {
             let z = if pair.is_some() { 2 } else { 1 };
-            return self.run("moe_gemv_g", &spec, [rows.div_ceil(rps * spec[7] as usize / 32), k, z], &[&w, &ids, &x, &y, &(stride as u64), &(w2 as u64), &(y2 as u64),
+            let nblk = rows.div_ceil(rps * spec[7] as usize / 32);
+            // A verify (several tokens' slots): block-major workgroups (constant 9), so the slots that share an expert
+            // read each of its row blocks back to back (moe_gemv_g.comp). One token keeps the slot-major order.
+            let grid = if ntok > 1 && moe_g_bm() { spec[9] = 1; [nblk * k, 1, z] } else { [nblk, k, z] };
+            return self.run("moe_gemv_g", &spec, grid, &[&w, &ids, &x, &y, &(stride as u64), &(w2 as u64), &(y2 as u64),
                 &(rows as u32), &(cols as u32), &(x_stride as u32), &(xg as u32), &(k as u32)]);
         }
         if ty.float_x() {

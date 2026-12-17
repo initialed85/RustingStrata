@@ -6,6 +6,7 @@ layout(constant_id = 5) const uint NT = 1;   // slots of one expert a workgroup 
 layout(constant_id = 6) const uint QS = 4;   // Q4_K: lane groups of 8 along a row (4, 2 or 1; 4 / QS rows side by side)
 layout(constant_id = 7) const uint WG = 64;  // invocations: WG / 32 subgroups
 layout(constant_id = 8) const uint R = 2;    // rows a subgroup (Q4_K: a lane group); Vk::moe_g_spec
+layout(constant_id = 9) const uint BM = 0;   // moe_gemv_g: 1 = workgroup x is block * slots + slot (Vk::moe_g_spec)
 const uint NSG = WG / 32;
 const uint G = T == 12 ? 4 / QS : 1;         // row groups in a subgroup
 const uint RS = R * G;                       // rows a subgroup
