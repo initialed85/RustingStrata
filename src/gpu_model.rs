@@ -513,6 +513,9 @@ struct Shortlist {
     buf: Buf,
     ids: Vec<u32>,
     in_set: Vec<bool>,
+    /// Cut to the most frequent rows (STRATA_MTP_DRAFT_VOCAB): tokens outside it are expected now and then, so it
+    /// turns off only when they are more than about 1 in 17 of the tokens seen (`note_short_tokens`).
+    pruned: bool,
 }
 
 /// The draft file's metadata sizes the DFlash buffers and the kernels write its tensors' outputs through raw
@@ -598,10 +601,34 @@ fn build_shortlist(m: &Model, gpu: &dyn Backend, output: Option<&GpuTensor>) -> 
         }
     }
     if ids.is_empty() || ids.len() >= c.n_vocab * 4 / 5 { return Ok(None); }
+    // STRATA_MTP_DRAFT_VOCAB=N: keep only the N most frequent of those rows (FR-Spec): the draft head's output GEMV
+    // reads N rows of the head, the verify still reads them all, so the output is unchanged; a token outside the set
+    // can only cost a draft. Frequency is the order of STRATA_MTP_DRAFT_FREQ (a file of token ids, most frequent
+    // first, whitespace separated), then token id (BPE merge order). Special tokens always stay.
+    let keep_n = std::env::var("STRATA_MTP_DRAFT_VOCAB").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
+    let pruned = keep_n > 0 && keep_n < ids.len();
+    if pruned {
+        let mut rank = vec![u32::MAX; c.n_vocab];
+        if let Some(path) = std::env::var_os("STRATA_MTP_DRAFT_FREQ") {
+            let txt = std::fs::read_to_string(&path).with_context(|| format!("STRATA_MTP_DRAFT_FREQ {}", path.to_string_lossy()))?;
+            for (r, id) in txt.split_whitespace().filter_map(|w| w.parse::<usize>().ok()).enumerate() {
+                if id < c.n_vocab && rank[id] == u32::MAX { rank[id] = r as u32; }
+            }
+        }
+        let special = |i: u32| arr[i as usize].as_str().is_some_and(|s| s.starts_with("<|") || matches!(s, "<think>" | "</think>"));
+        let mut order: Vec<u32> = ids.clone();
+        order.sort_by_key(|&i| (!special(i), rank[i as usize], i));
+        order.truncate(keep_n);
+        order.sort_unstable();
+        in_set = vec![false; c.n_vocab];
+        for &i in &order { in_set[i as usize] = true; }
+        ids = order;
+    }
+    if pruned { crate::say!("MTP draft vocabulary: {} of {} rows", ids.len(), c.n_vocab); }
     let gpu_ids: Vec<i32> = ids.iter().map(|&x| x as i32).collect();
     let buf = gpu.zeros::<i32>(gpu_ids.len())?;
     gpu.put(&gpu_ids, &buf, 0)?;
-    Ok(Some(Shortlist { buf, ids, in_set }))
+    Ok(Some(Shortlist { buf, ids, in_set, pruned }))
 }
 
 struct MtpHead {
@@ -620,11 +647,39 @@ struct MtpHead {
     adapt_window: u16,
     /// Remaining plain/one-token bypass steps before probing MTP/EAGLE3 again after low acceptance.
     adapt_skip: u8,
+    /// STRATA_MTP_QSA: the row of the last forward whose QSA cells (the last QSA layer's) the draft block attends to.
+    sel_row: std::cell::Cell<usize>,
     /// Sorted ASCII/Latin/Greek/Math/Code/Special vocab subset for fast MTP draft `lm_head` (`0.55 MB` index buffer).
     short: Option<Shortlist>,
     /// Count of out-of-shortlist tokens seen in the current sequence; >4 auto-disables shortlist cleanly.
     short_oob: std::cell::Cell<usize>,
     use_short: std::cell::Cell<bool>,
+}
+
+/// A QSA model's draft block (which has no indexer of its own here) attends to the cells the main model's last QSA
+/// layer picked for the draft's row in the last forward, not to every position: ~2k cells, not the whole context.
+/// Only the draft changes; the verify, and so the output, does not. On the M2 Max at 25k: a draft 4.8 -> 2.7 ms with
+/// the same drafts accepted. STRATA_MTP_QSA=0 attends to every position again.
+fn mtp_qsa() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("STRATA_MTP_QSA").is_none_or(|v| v != "0"))
+}
+
+/// STRATA_MTP_PROF=1: every 256 speculative steps, the mean time of their drafting, verify and rollback.
+fn mtp_prof() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("STRATA_MTP_PROF").is_some_and(|v| v != "0"))
+}
+
+fn mtp_prof_add(k: usize, draft: Duration, verify: Duration, roll: Duration) {
+    static ACC: std::sync::Mutex<(usize, usize, Duration, Duration, Duration)> = std::sync::Mutex::new((0, 0, Duration::ZERO, Duration::ZERO, Duration::ZERO));
+    let mut a = ACC.lock().unwrap();
+    a.0 += 1; a.1 += k; a.2 += draft; a.3 += verify; a.4 += roll;
+    if a.0 == 256 {
+        let ms = |d: Duration| d.as_secs_f64() * 1e3 / 256.0;
+        crate::say!("mtp_prof: 256 steps, {:.2} drafts a step: draft {:.2} ms, verify {:.2} ms, rollback {:.2} ms a step", a.1 as f64 / 256.0, ms(a.2), ms(a.3), ms(a.4));
+        *a = (0, 0, Duration::ZERO, Duration::ZERO, Duration::ZERO);
+    }
 }
 
 /// Draft depth after the recent acceptance window. Partial-MoE runs are more sensitive because a verify pass can
@@ -1359,6 +1414,7 @@ impl<'a> GpuModel<'a> {
                     pend: vec![],
                     adapt_window: 0x0FFF,
                     adapt_skip: 0,
+                    sel_row: Default::default(),
                     short: None,
                     short_oob: std::cell::Cell::new(0),
                     use_short: std::cell::Cell::new(false),
@@ -1385,6 +1441,7 @@ impl<'a> GpuModel<'a> {
                     pend: vec![],
                     adapt_window: 0x0FFF,
                     adapt_skip: 0,
+                    sel_row: Default::default(),
                     short,
                     short_oob: std::cell::Cell::new(0),
                     use_short: std::cell::Cell::new(has_short),
@@ -1852,6 +1909,16 @@ impl<'a> GpuModel<'a> {
             if !use_c.get() { return; }
             let Some(sl) = short else { return };
             let mut oob = oob_c.get();
+            if sl.pruned {
+                // A leaky count: +16 for a token outside the set, -1 for one inside, off past 8 net outside tokens, so
+                // it stays on while they are under 1 in 17 of the text (other scripts than the set's: most of them).
+                for &tok in tokens {
+                    oob = if sl.in_set.get(tok as usize).copied().unwrap_or(false) { oob.saturating_sub(1) } else { oob + 16 };
+                    if oob > 128 { use_c.set(false); break; }
+                }
+                oob_c.set(oob);
+                return;
+            }
             for &tok in tokens {
                 if !sl.in_set.get(tok as usize).copied().unwrap_or(false) {
                     oob += 1;
@@ -4410,12 +4477,15 @@ impl<'a> GpuModel<'a> {
         };
         let mut toks = vec![t];
         let mut hid = self.row_ptr(row + 1 - nf);
+        let t_draft = mtp_prof().then(std::time::Instant::now);
+        self.tail().mtp.as_ref().unwrap().sel_row.set(row);
         for i in 0..k_eff {
             let d = if i == 0 { self.mtp_run(&first, hid, true)? } else { self.mtp_run(&toks[i..=i], hid, true)? };
             hid = self.tail().mtp.as_ref().unwrap().x.addr() + 4 * ((if i == 0 { nf } else { 1 } - 1) * self.row_width()) as u64;
             toks.push(d);
         }
         let start = self.pos;
+        let t_verify = mtp_prof().then(std::time::Instant::now);
         let (n, next) = if smp.temp <= 0.0 {
             self.verify_greedy(&toks, |am| (0..k_eff).take_while(|&i| am[i] == toks[i + 1]).count())?
         } else {
@@ -4428,7 +4498,11 @@ impl<'a> GpuModel<'a> {
         };
         self.drafts.0 += k_eff;
         self.drafts.1 += n;
+        let t_roll = mtp_prof().then(std::time::Instant::now);
         if n < k_eff { self.rollback(start, n + 1)?; }
+        if let (Some(a), Some(b), Some(c)) = (t_draft, t_verify, t_roll) {
+            mtp_prof_add(k_eff, b - a, c - b, c.elapsed());
+        }
         // Draft head entries past t were made from draft hidden states: the next call redoes them from main rows.
         let h = self.tail_mut().mtp.as_mut().unwrap();
         h.pos = hp + 1;
@@ -4673,7 +4747,7 @@ impl<'a> GpuModel<'a> {
         g.put(&steps, &h.step_buf, 0)?;
         // `run` keys are token counts (below 8); the top bit keeps these keys apart from them.
         let gq = gq_min(h.pos, nt);
-        let key = { let mut s = std::hash::DefaultHasher::new(); (hid, nt, head, gq, self.cur, short_on).hash(&mut s); s.finish() | 1 << 63 };
+        let key = { let mut s = std::hash::DefaultHasher::new(); (hid, nt, head, gq, self.cur, short_on, h.sel_row.get()).hash(&mut s); s.finish() | 1 << 63 };
         if !self.lora_host { g.graph(key, &mut || self.mtp_forward(hid, nt, head, gq, false, short_on))?; } else { self.mtp_forward(hid, nt, head, gq, false, short_on)?; }
         let is_eagle = self.mtp.as_ref().is_some_and(|h| h.eagle.is_some());
         let mut d = if head { g.get::<i32>(&self.amax, 0, 1)?[0] as u32 } else { if !is_eagle { g.sync()?; } 0 };
@@ -5112,6 +5186,10 @@ impl<'a> GpuModel<'a> {
                             }
                             g.qsa_select(p("iqn"), a.pool[self.cur].addr(), b.score.addr(), b.sel.addr(), 0, step, 0, nt, b.nbs, b.top, b.sst, 0, kw)?;
                             (b.sel.addr(), b.sst)
+                        }
+                        (None, Some(b)) if il == c.n_layer && nt == 1 && mtp_qsa() => {
+                            let row = self.mtp.as_ref().map_or(0, |h| h.sel_row.get());
+                            (b.sel.addr() + (4 * row * b.sst) as u64, b.sst)
                         }
                         _ => (0, 0),
                     };
