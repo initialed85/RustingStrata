@@ -925,6 +925,12 @@ pub struct Stats {
     pub prompt_tokens: u64,
     pub cached_tokens: u64,
     pub completion_tokens: u64,
+    /// Prefill and decode seconds of answered requests (their `prefill_ms` / `decode_ms`), so a scraper can divide
+    /// tokens by time instead of rating token counters that only move when a request ends.
+    #[serde(skip)]
+    pub prefill_seconds: f64,
+    #[serde(skip)]
+    pub decode_seconds: f64,
     /// The latest requests, oldest first (at most 40).
     pub recent: std::collections::VecDeque<Last>,
 }
@@ -1108,7 +1114,7 @@ impl Default for Stats {
             vram: None, ram_cap: None, experts: None, drafts: None, draft_kind: None, busy: 0, live_tokens: 0,
             state: "idle", live_prompt: 0, live_prompt_read: 0, live_prefill_tok_s: 0.0,
             prefill_base: 0, prefill_started: None,
-            requests: 0, prompt_tokens: 0, cached_tokens: 0, completion_tokens: 0, recent: Default::default(),
+            requests: 0, prompt_tokens: 0, cached_tokens: 0, completion_tokens: 0, prefill_seconds: 0.0, decode_seconds: 0.0, recent: Default::default(),
         }
     }
 }
@@ -1163,6 +1169,8 @@ impl Stats {
         self.prompt_tokens += l.prompt_tokens as u64;
         self.cached_tokens += l.cached_tokens as u64;
         self.completion_tokens += l.completion_tokens as u64;
+        self.prefill_seconds += l.prefill_ms.max(0.0) / 1000.0;
+        self.decode_seconds += l.decode_ms.max(0.0) / 1000.0;
         if self.recent.len() == 40 { self.recent.pop_front(); }
         self.recent.push_back(l);
     }
@@ -1202,6 +1210,10 @@ impl Stats {
             m("expert_hits_total", "counter", "Routed experts found on the GPU since the model loaded.", h);
             m("expert_misses_total", "counter", "Routed experts computed on the CPU since the model loaded.", x);
         }
+        for (name, help, v) in [("prefill_seconds_total", "Prefill seconds (to the first token) of answered requests; (prompt - cached prompt) tokens over this is the prefill rate.", self.prefill_seconds),
+                                ("decode_seconds_total", "Decode seconds of answered requests; completion tokens over this is the decode rate.", self.decode_seconds)] {
+            s += &format!("# HELP strata_{name} {help}\n# TYPE strata_{name} counter\nstrata_{name} {v:.3}\n");
+        }
         s
     }
 
@@ -1210,7 +1222,7 @@ impl Stats {
         let recent = std::mem::take(&mut self.recent);
         *self = Stats { loading: model.is_some(), state: if model.is_some() { "loading" } else { "idle" }, model,
             requests: self.requests, prompt_tokens: self.prompt_tokens, cached_tokens: self.cached_tokens,
-            completion_tokens: self.completion_tokens, recent, ..Default::default() };
+            completion_tokens: self.completion_tokens, prefill_seconds: self.prefill_seconds, decode_seconds: self.decode_seconds, recent, ..Default::default() };
     }
 }
 
