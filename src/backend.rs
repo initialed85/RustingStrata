@@ -739,6 +739,13 @@ pub trait Backend: Send {
         self.hc_write(r, out, inj, n, hc, nt, clear)?;
         self.rms_norm_streams(r, w, xn, n, hc, nt, eps)
     }
+    /// A whole qwen4exp hyper-connection read of the stacks at `r` (`hc_read` in gpu_model.rs: `pre`'s pending
+    /// `hc_write` of (out, clear) with the old `inj`, the stream norms into `xn`, `lo` = silu(down xn / hc), `inj` = inject
+    /// xn, `h` = the mix, `hq` its quantization; `hg` is a scratch, `cnt` nt zeroed u32 tickets, left zero) in fewer
+    /// launches where the backend can; false (nothing done) where it cannot.
+    #[allow(clippy::too_many_arguments)]
+    fn hc_read_fused(&self, _r: u64, _pre: Option<(u64, bool)>, _norm: &GpuTensor, _down: &GpuTensor, _inj: &GpuTensor, _up: &GpuTensor, _xn: u64, _lo: u64,
+                     _injo: u64, _hg: u64, _h: u64, _hq: u64, _cnt: u64, _n: usize, _hc: usize, _nt: usize, _eps: f32) -> anyhow::Result<bool> { Ok(false) }
     /// `hc_mix`, then `quant_xq` of its output into `xq` when `xq` is not 0, in one launch where the backend can.
     fn hc_mix_q(&self, xn: u64, g: u64, out: u64, n: usize, hc: usize, nt: usize, xq: u64) -> anyhow::Result<()> {
         self.hc_mix(xn, g, out, n, hc, nt)?;

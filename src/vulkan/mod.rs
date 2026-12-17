@@ -42,6 +42,8 @@ const SPV_NOF64: &[(&str, &[u8])] = &[
 const MSL: &[(&str, &str, [u32; 3])] = &[
     ("gemm_mma", include_str!("msl/gemm_mma.metal"), [128, 1, 1]),
     ("gemv_q8m", include_str!("msl/gemv_q8m.metal"), [128, 1, 1]),
+    ("hc_down", include_str!("msl/hc_down.metal"), [256, 1, 1]),
+    ("hc_upmix", include_str!("msl/hc_upmix.metal"), [128, 1, 1]),
 ];
 
 /// MoltenVK's vkSetWorkgroupSizeMVK, from the libMoltenVK image the Vulkan loader has already loaded (the loader does
@@ -1370,6 +1372,12 @@ fn gemm_mma_shape() -> (usize, usize, usize) {
     *S.get_or_init(|| (e("STRATA_VK_MMA_BN", 64), e("STRATA_VK_MMA_MP", 64), e("STRATA_VK_MMA_NT", 128)))
 }
 
+/// Apple GPUs, opt-in: STRATA_VK_HC_MSL=1 runs a hyper-connection read (stream norms, down / inject GEMVs, up GEMV,
+/// mix and its quantization: 4 dispatches) as hc_down + hc_upmix (msl/). Read per call, like STRATA_VK_GEMV_MSL.
+fn hc_msl() -> bool {
+    cfg!(target_os = "macos") && std::env::var("STRATA_VK_HC_MSL").ok().as_deref() == Some("1")
+}
+
 /// Apple GPUs, opt-in: STRATA_VK_GEMV_MSL=1 runs the f32-x Q8_0 decode GEMVs (gemv_g) as gemv_q8m (msl/gemv_q8m.metal).
 /// Read per call (decode records its dispatches once, into graphs), so a test can compare the two in one process.
 fn gemv_msl() -> bool {
@@ -2281,6 +2289,21 @@ impl Backend for Vk {
             return Ok(());
         }
         self.run("hc_mix", &[self.0.llama], [n.div_ceil(256), nt, 1], &[&xn, &g, &out, &(n as u32), &(hc as u32), &xq])
+    }
+    fn hc_read_fused(&self, r: u64, pre: Option<(u64, bool)>, norm: &GpuTensor, down: &GpuTensor, inj: &GpuTensor, up: &GpuTensor, xn: u64, lo: u64,
+                     injo: u64, hg: u64, h: u64, hq: u64, cnt: u64, n: usize, hc: usize, nt: usize, eps: f32) -> anyhow::Result<bool> {
+        let d = hc * n;
+        let q8 = |w: &GpuTensor| w.ty == GgmlType::Q8_0;
+        if !hc_msl() || self.0.llama != 0 || hc != 4 || nt == 0 || nt > 4 || n % 256 != 0 || !q8(down) || !q8(inj) || !q8(up)
+            || down.cols != d || inj.cols != d || up.rows != d || up.cols > 256 || up.cols % 32 != 0 || up.cols != down.rows { return Ok(false) }
+        let (rows, rows2) = (down.rows, inj.rows);
+        // The new inj goes to hg (free here) until hc_upmix's last workgroup copies it over the old one.
+        let (out, clear) = pre.unwrap_or((0, false));
+        self.run("hc_down", &[], [(rows + rows2).div_ceil(2), nt, 1], &[&r, &norm.ptr, &xn, &down.ptr, &inj.ptr, &lo, &hg, &out, &injo, &(rows as u32), &(rows2 as u32),
+            &(n as u32), &(hc as u32), &down.scale, &inj.scale, &(1.0 / hc as f32), &eps])?;
+        self.run("hc_upmix", &[], [n / 32, nt, 1], &[&lo, &up.ptr, &xn, &h, &hq, &r, &out, &injo, &hg, &cnt, &(n as u32), &(hc as u32), &(up.cols as u32),
+            &(nt as u32), &up.scale, &(clear as u32)])?;
+        Ok(true)
     }
     fn hc_write(&self, r: u64, out: u64, inj: u64, n: usize, hc: usize, nt: usize, clear: bool) -> anyhow::Result<()> {
         self.run("hc_write", &[], [n.div_ceil(256), nt, 1], &[&r, &out, &inj, &(n as u32), &(hc as u32), &(clear as u32)])

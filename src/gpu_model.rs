@@ -3733,6 +3733,9 @@ impl<'a> GpuModel<'a> {
     fn hc_read(&self, hr: &HcRead, r: u64, nt: usize, a: &HcAt, pre: Option<(u64, bool)>) -> anyhow::Result<()> {
         let (c, g) = (&self.m.cfg, &self.gpu);
         let (ne, hc, d) = (c.n_embd, c.hc_n, c.hc_n * c.n_embd);
+        if let (false, Some(inj), Some(cnt)) = (a.gemm, &hr.inject, self.hc_cnt.as_ref().filter(|_| nt <= HC_CNT)) {
+            if g.hc_read_fused(r, pre, &hr.norm, &hr.down, inj, &hr.up, a.xn, a.lo, a.inj, a.hg, a.h, a.hq, cnt.addr(), ne, hc, nt, c.eps)? { return Ok(()); }
+        }
         match pre {
             Some((out, clear)) => g.hc_write_norm(r, out, a.inj, hr.norm.ptr, a.xn, ne, hc, nt, clear, c.eps, self.hc_cnt.as_ref().filter(|_| nt <= HC_CNT).map_or(0, |b| b.addr()))?,
             None => self.gnorm(r, hr.norm.ptr, a.xn, nt)?,
