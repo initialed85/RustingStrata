@@ -36,6 +36,42 @@ const SPV_NOF64: &[(&str, &[u8])] = &[
     ("swiglu_q", include_bytes!("spv_nof64/quant_xq.spv")),
 ];
 
+/// Native Metal kernels (Apple GPUs through MoltenVK): MSL source that MoltenVK compiles in place of SPIR-V
+/// (kMVKMagicNumberMSLSourceCode), with the workgroup size set by vkSetWorkgroupSizeMVK since there is no SPIR-V to
+/// read it from. The entry point is `main0`; push constants are buffer 0, as SPIRV-Cross lays them out for our SPIR-V.
+const MSL: &[(&str, &str, [u32; 3])] = &[
+    ("gemm_mma", include_str!("msl/gemm_mma.metal"), [128, 1, 1]),
+    ("gemv_q8m", include_str!("msl/gemv_q8m.metal"), [128, 1, 1]),
+];
+
+/// MoltenVK's vkSetWorkgroupSizeMVK, from the libMoltenVK image the Vulkan loader has already loaded (the loader does
+/// not dispatch it: its first argument is a shader module, not a dispatchable handle).
+#[cfg(target_os = "macos")]
+fn mvk_set_workgroup_size() -> Option<unsafe extern "C" fn(u64, u32, u32, u32)> {
+    use std::ffi::{c_char, c_void, CStr};
+    unsafe extern "C" {
+        fn _dyld_image_count() -> u32;
+        fn _dyld_get_image_name(i: u32) -> *const c_char;
+        fn dlopen(path: *const c_char, mode: i32) -> *mut c_void;
+        fn dlsym(h: *mut c_void, sym: *const c_char) -> *mut c_void;
+    }
+    static F: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    let f = *F.get_or_init(|| unsafe {
+        for i in 0.._dyld_image_count() {
+            let n = _dyld_get_image_name(i);
+            if n.is_null() || !CStr::from_ptr(n).to_bytes().ends_with(b"libMoltenVK.dylib") { continue; }
+            let h = dlopen(n, 0x1 | 0x10);  // RTLD_LAZY | RTLD_NOLOAD
+            if h.is_null() { continue; }
+            let s = dlsym(h, c"vkSetWorkgroupSizeMVK".as_ptr());
+            if !s.is_null() { return Some(s as usize); }
+        }
+        None
+    });
+    f.map(|a| unsafe { std::mem::transmute::<usize, unsafe extern "C" fn(u64, u32, u32, u32)>(a) })
+}
+#[cfg(not(target_os = "macos"))]
+fn mvk_set_workgroup_size() -> Option<unsafe extern "C" fn(u64, u32, u32, u32)> { None }
+
 const SPV: &[(&str, &[u8])] = &[
     ("add", include_bytes!("spv/add.spv")),
     ("argmax_rows", include_bytes!("spv/argmax_rows.spv")),
@@ -968,6 +1004,16 @@ impl Inner {
     /// The pipeline of kernel `name` with specialization constants `spec` (ids 0, 1, ...), created on first use.
     fn pipeline(&self, st: &mut State, name: &'static str, spec: &[u32]) -> anyhow::Result<vk::Pipeline> {
         if let Some(&p) = st.pipes.get(&(name, spec.to_vec())) { return Ok(p); }
+        if let Some(&(_, src, wg)) = MSL.iter().find(|m| m.0 == name) {
+            // Kernel development: STRATA_VK_MSL_DIR=<dir> takes <dir>/<name>.metal instead of the built-in source.
+            let over = std::env::var_os("STRATA_VK_MSL_DIR").and_then(|d| std::fs::read_to_string(std::path::Path::new(&d).join(format!("{name}.metal"))).ok());
+            let wg = match name {
+                "gemm_mma" => [gemm_mma_shape().2 as u32, 1, 1],
+                "gemv_q8m" => [32 * spec[8], 1, 1],  // NSG simdgroups
+                _ => wg,
+            };
+            return self.pipeline_msl(st, name, spec, over.as_deref().unwrap_or(src), wg);
+        }
         let code = (if self.no_f64 { SPV_NOF64.iter().find(|s| s.0 == name) } else { None }).or_else(|| SPV.iter().find(|s| s.0 == name)).with_context(|| format!("no Vulkan kernel {name}"))?.1;
         // One choke point for Workgroup shared memory: the driver creates such a pipeline and faults at dispatch.
         spv_smem::check_shared_memory(name, spec, self.kv_k_mode, self.kv_v_mode, self.smem_limit)?;
@@ -1006,6 +1052,31 @@ impl Inner {
     }
 }
 
+impl Inner {
+    /// A pipeline from MSL source (`MSL`); the same layout, push constants and specialization constants (as Metal
+    /// function constants) as the SPIR-V kernels.
+    fn pipeline_msl(&self, st: &mut State, name: &'static str, spec: &[u32], src: &str, wg: [u32; 3]) -> anyhow::Result<vk::Pipeline> {
+        use ash::vk::Handle;
+        let set_wg = mvk_set_workgroup_size().with_context(|| format!("{name}: MSL kernels need MoltenVK (vkSetWorkgroupSizeMVK)"))?;
+        let mut bytes = 0x19960412u32.to_le_bytes().to_vec();  // kMVKMagicNumberMSLSourceCode
+        bytes.extend(src.as_bytes());
+        bytes.resize((bytes.len() + 1).next_multiple_of(4), 0);  // NUL-terminated, whole words
+        let words: Vec<u32> = bytes.chunks(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        let m = unsafe { self.dev.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&words), None) }?;
+        unsafe { set_wg(m.as_raw(), wg[0], wg[1], wg[2]) };
+        let n = spec.len() as u32;
+        let entries: Vec<_> = (0..n).map(|i| vk::SpecializationMapEntry::default().constant_id(i).offset(4 * i).size(4)).collect();
+        let data: Vec<u8> = spec.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let si = vk::SpecializationInfo::default().map_entries(&entries).data(&data);
+        let stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(m).name(c"main0").specialization_info(&si);
+        let r = unsafe { self.dev.create_compute_pipelines(vk::PipelineCache::null(), &[vk::ComputePipelineCreateInfo::default().stage(stage).layout(self.layout)], None) };
+        unsafe { self.dev.destroy_shader_module(m, None) };
+        let p = r.map_err(|e| e.1).with_context(|| format!("create pipeline {name} (MSL)"))?[0];
+        st.pipes.insert((name, spec.to_vec()), p);
+        Ok(p)
+    }
+}
+
 impl Vk {
     /// `step[0]` on the host, cached until a host copy writes that step buffer. Prefill reads it once per chunk to
     /// choose how much attention work one submit may hold.
@@ -1031,7 +1102,7 @@ pub(crate) static VK_KCOUNT: std::sync::LazyLock<Mutex<std::collections::HashMap
 
 /// Spike (decode profile): a kernel's label, its name plus the weight type for the weight kernels ("gemv_q:Q4_K").
 fn klabel(name: &str, spec: &[u32]) -> String {
-    let weight = matches!(name, "gemv_q" | "gemv_g" | "gemv_qf" | "gemv_f" | "moe_gemv_q" | "moe_gemv_g" | "moe_down_g" | "moe_gemv_f" | "moe_down_combine" | "dequant" | "gemm_f" | "gemm_f_dp" | "gemm_f_dp2" | "gemmi_dp");
+    let weight = matches!(name, "gemv_q" | "gemv_g" | "gemv_qf" | "gemv_f" | "moe_gemv_q" | "moe_gemv_g" | "moe_down_g" | "moe_gemv_f" | "moe_down_combine" | "dequant" | "gemm_f" | "gemm_f_dp" | "gemm_f_dp2" | "gemm_mma" | "gemmi_dp");
     match spec.get(1).and_then(|&id| GgmlType::from_u32(id).ok()) {
         Some(t) if weight => format!("{name}:{}", t.name()),
         _ => name.to_string(),
@@ -1114,11 +1185,34 @@ impl Vk {
     fn run(&self, name: &'static str, spec: &[u32], groups: [usize; 3], args: &[&dyn Arg]) -> anyhow::Result<()> {
         let mut pc = Vec::with_capacity(128);
         for a in args { a.put(&mut pc) }
+        // gemv_g on Q8_0 as gemv_q8m (STRATA_VK_GEMV_MSL=1): the same push constants, a work shape chosen per matrix.
+        let q8m;
+        let (name, spec, groups) = if name == "gemv_g" && spec.get(1) == Some(&8) && gemv_msl() {
+            let u = |o: usize| u32::from_le_bytes(pc[o..o + 4].try_into().unwrap()) as usize;
+            let (tot, cols) = (u(52) + u(56), u(60));
+            let (r, nsg, ks) = gemv_q8m_shape(tot, cols);
+            q8m = [&spec[..6], &[0, r as u32, nsg as u32, ks as u32]].concat();
+            ("gemv_q8m", &q8m[..], [tot.div_ceil(if ks != 0 { r } else { r * nsg }), 1, 1])
+        } else { (name, spec, groups) };
         assert!(pc.len() <= 128, "{name}: {} bytes of push constants", pc.len());
         let mut st = self.0.st();
         let p = self.0.pipeline(&mut st, name, spec)?;
         let cb = self.0.cb(&mut st)?;
         let d = &self.0.dev;
+        if MSL.iter().any(|m| m.0 == name) {
+            // MoltenVK makes the device-address buffers resident (useResources) for an encoder when it binds a pipeline
+            // whose SPIR-V declares PhysicalStorageBufferAddresses; it cannot tell that of MSL source, whose pointers
+            // would then read zeros and drop writes. A one-workgroup dispatch of add with n = 0 (no memory touched)
+            // first, in the same encoder, does it.
+            let pa = self.0.pipeline(&mut st, "add", &[])?;
+            let mut z = Vec::with_capacity(20);
+            for a in [&0u64 as &dyn Arg, &0u64, &0u32] { a.put(&mut z) }
+            unsafe {
+                d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pa);
+                d.cmd_push_constants(cb, self.0.layout, vk::ShaderStageFlags::COMPUTE, 0, &z);
+                d.cmd_dispatch(cb, 1, 1, 1);
+            }
+        }
         unsafe {
             d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, p);
             d.cmd_push_constants(cb, self.0.layout, vk::ShaderStageFlags::COMPUTE, 0, &pc);
@@ -1136,7 +1230,14 @@ impl Vk {
                         d.cmd_dispatch(cb, groups[0] as u32, groups[1] as u32, groups[2] as u32);
                     }
                 }
-                if std::env::var_os("STRATA_VK_COUNT").is_some() { *VK_KCOUNT.lock().unwrap().entry(l).or_default() += 1; }
+                if std::env::var_os("STRATA_VK_COUNT").is_some() {
+                    // STRATA_VK_COUNT=shape: gemv_g labels carry the matrix shape (rows + rows2 x cols).
+                    let l = if name == "gemv_g" && std::env::var("STRATA_VK_COUNT").as_deref() == Ok("shape") && pc.len() >= 64 {
+                        let u = |o: usize| u32::from_le_bytes(pc[o..o + 4].try_into().unwrap());
+                        format!("{l}:{}+{}x{}:nt{}", u(52), u(56), u(60), spec.get(5).copied().unwrap_or(0))
+                    } else { l };
+                    *VK_KCOUNT.lock().unwrap().entry(l).or_default() += 1;
+                }
             }
         }
         if !st.batch || name == "quant_xq" { self.0.barrier(cb, false); }
@@ -1253,6 +1354,44 @@ fn moe_g_fuse() -> bool {
     *ON.get_or_init(|| std::env::var("STRATA_VK_MOE_G_FUSE").ok().as_deref() != Some("0"))
 }
 
+/// Apple GPUs through MoltenVK, opt-in: STRATA_VK_GEMM_MMA=1 runs the f16 prefill GEMM as gemm_mma (native Metal,
+/// simdgroup matrices; see msl/gemm_mma.metal) for the weight types it decodes, in place of gemm_f_dp2. The same f16
+/// inputs, the sums in another order: not bit-identical. Read per call, like STRATA_VK_GEMM2.
+fn gemm_mma(apple: bool, ty: GgmlType) -> bool {
+    apple && cfg!(target_os = "macos") && std::env::var("STRATA_VK_GEMM_MMA").ok().as_deref() == Some("1")
+        && matches!(ty, GgmlType::Q8_0 | GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K | GgmlType::IQ3XXS | GgmlType::IQ3S | GgmlType::IQ4XS | GgmlType::BF16)
+}
+
+/// (BN, MP, NT): weight rows, positions and invocations a gemm_mma workgroup. STRATA_VK_MMA_BN / _MP / _NT override
+/// them for kernel development, with a STRATA_VK_MSL_DIR source built for the same values.
+fn gemm_mma_shape() -> (usize, usize, usize) {
+    let e = |k: &str, d: usize| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
+    static S: std::sync::OnceLock<(usize, usize, usize)> = std::sync::OnceLock::new();
+    *S.get_or_init(|| (e("STRATA_VK_MMA_BN", 64), e("STRATA_VK_MMA_MP", 64), e("STRATA_VK_MMA_NT", 128)))
+}
+
+/// Apple GPUs, opt-in: STRATA_VK_GEMV_MSL=1 runs the f32-x Q8_0 decode GEMVs (gemv_g) as gemv_q8m (msl/gemv_q8m.metal).
+/// Read per call (decode records its dispatches once, into graphs), so a test can compare the two in one process.
+fn gemv_msl() -> bool {
+    cfg!(target_os = "macos") && std::env::var("STRATA_VK_GEMV_MSL").ok().as_deref() == Some("1")
+}
+
+/// gemv_q8m's work shape (R rows a workgroup or simdgroup, NSG simdgroups, KS: the simdgroups split each row's blocks)
+/// for a Q8_0 matrix of `rows` x `cols` (both matrices of a pair). STRATA_VK_GQ8=R,NSG,KS overrides (tuning).
+fn gemv_q8m_shape(rows: usize, cols: usize) -> (usize, usize, usize) {
+    static O: std::sync::OnceLock<Option<(usize, usize, usize)>> = std::sync::OnceLock::new();
+    let o = O.get_or_init(|| {
+        let v: Vec<usize> = std::env::var("STRATA_VK_GQ8").ok()?.split(',').filter_map(|x| x.parse().ok()).collect();
+        (v.len() == 3 && (1..=8).contains(&v[0]) && (1..=8).contains(&v[1])).then(|| (v[0], v[1], v[2]))
+    });
+    if let Some(o) = *o { return o }
+    // M2 Max, weights streamed from DRAM (tests/vulkan_gemv_speed.rs): 2 rows x 8 simdgroups splitting the row from
+    // 1024 columns (12288 x 2048: 99.6 -> ~88 us, 2048 x 4096: 33.4 -> 29.6), one row a simdgroup at 512 (2048 x 512),
+    // 2 rows a simdgroup at 256 (hc up, 8192 x 256: 13.5 -> 11.4).
+    let _ = rows;
+    if cols >= 1024 { (2, 8, 1) } else if cols >= 512 { (1, 4, 0) } else { (2, 4, 0) }
+}
+
 fn gemm2(apple: bool) -> bool {
     match std::env::var("STRATA_VK_GEMM2").ok().as_deref() { Some("1") => true, Some("0") => false, _ => apple }
 }
@@ -1315,6 +1454,10 @@ impl Vk {
             let args: [&dyn Arg; 12] = [&tiles, &wd, &x, &xrow, &y, &(nd as u32), &(x_stride as u32), &(y_stride as u32), tail[0], tail[1], tail[2], tail[3]];
             // gemm_f_dp2 (Apple GPUs, STRATA_VK_GEMM2): the same products, bit for bit, in a layout that reads shared memory
             // in runs (see its header and `gemm2`).
+            if !self.0.coop && gemm_mma(self.0.apple, ty) {
+                let (bn, mp, _) = gemm_mma_shape();
+                return self.run("gemm_mma", &spec, [rows.div_ceil(bn), grid[1] * (128 / mp), 1], &args);
+            }
             if !self.0.coop && gemm2(self.0.apple) {
                 return self.run("gemm_f_dp2", &spec, grid, &args);
             }
