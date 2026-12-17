@@ -104,3 +104,53 @@ fn vulkan_hc_read_fused_matches() {
     }
     unsafe { std::env::remove_var("STRATA_VK_HC_MSL") };
 }
+
+/// Speed (`--ignored`): one token's hyper-connection read with a pending write, fused (STRATA_VK_HC_MSL=1) and not,
+/// cycling 48 copies of the weights so they stream from DRAM as in a decode.
+#[test]
+#[ignore]
+fn vulkan_hc_read_speed() {
+    let _lock = common::gpu_lock();
+    let Ok(vk) = Vk::new(0) else { eprintln!("SKIP: no Vulkan device"); return };
+    let g: &dyn Backend = &vk;
+    let (hc, n, rank, eps) = (4usize, 2048usize, 256usize, 1e-6f32);
+    let d = hc * n;
+    let raw = std::fs::read("tests/fixtures/Q8_0.raw").unwrap();
+    let sbb = GgmlType::Q8_0.row_bytes(256);
+    let nsb = raw.len() / sbb;
+    let mkq = |rows: usize, cols: usize, salt: usize| {
+        let mut data = Vec::with_capacity(rows * cols / 256 * sbb);
+        for r in 0..rows { for b in 0..cols / 256 { let s = (r * 7 + b * 3 + salt) % nsb; data.extend_from_slice(&raw[s * sbb..(s + 1) * sbb]); } }
+        g.upload(&Tensor { ty: GgmlType::Q8_0, cols, rows, data: &data, scale: 1.0 }).unwrap()
+    };
+    let nw = 48;
+    let ws: Vec<_> = (0..nw).map(|i| (mkq(rank, d, i), mkq(hc, d, i + 1), mkq(d, rank, i + 2))).collect();
+    let gb: Vec<u8> = (0..d).flat_map(|i| (0.5 + (i as f32 * 0.37).fract()).to_le_bytes()).collect();
+    let wn = g.upload(&Tensor { ty: GgmlType::F32, cols: d, rows: 1, data: &gb, scale: 1.0 }).unwrap();
+    let r = up(g, &(0..d).map(|i| ((i as f32 * 0.618).fract() - 0.5) * 0.01).collect::<Vec<_>>());
+    let o = g.zeros::<f32>(n).unwrap();
+    let (xn, lo, inj, hg, h) = (g.zeros::<f32>(d).unwrap(), g.zeros::<f32>(rank).unwrap(), g.zeros::<f32>(hc).unwrap(), g.zeros::<f32>(d).unwrap(), g.zeros::<f32>(n).unwrap());
+    let hq = g.zeros::<u8>(n + n / 8).unwrap();
+    let cnt = g.zeros::<u32>(64).unwrap();
+    for fused in [false, true, false, true] {
+        unsafe { std::env::set_var("STRATA_VK_HC_MSL", if fused { "1" } else { "0" }) };
+        let run = |i: usize| {
+            let (wd, wi, wu) = &ws[i % nw];
+            let pr = Some((o.addr(), true));
+            if !g.hc_read_fused(r.addr(), pr, &wn, wd, wi, wu, xn.addr(), lo.addr(), inj.addr(), hg.addr(), h.addr(), hq.addr(), cnt.addr(), n, hc, 1, eps).unwrap() {
+                g.hc_write_norm(r.addr(), o.addr(), inj.addr(), wn.ptr, xn.addr(), n, hc, 1, true, eps, cnt.addr()).unwrap();
+                assert!(g.gemvq2_silu_n(wd, wi, xn.addr(), d, lo.addr(), inj.addr(), 1, 0.25).unwrap());
+                g.gemvq(wu, lo.addr(), rank, 0, hg.addr(), d, 1).unwrap();
+                g.hc_mix_q(xn.addr(), hg.addr(), h.addr(), n, hc, 1, hq.addr()).unwrap();
+            }
+        };
+        for i in 0..20 { run(i); }
+        g.sync().unwrap();
+        let it = 400;
+        let t0 = std::time::Instant::now();
+        for i in 0..it { run(i); }
+        g.sync().unwrap();
+        eprintln!("hc_read_speed fused {fused}: {:.1} us a read", t0.elapsed().as_secs_f64() / it as f64 * 1e6);
+    }
+    unsafe { std::env::remove_var("STRATA_VK_HC_MSL") };
+}

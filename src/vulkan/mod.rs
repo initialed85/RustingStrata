@@ -43,7 +43,7 @@ const MSL: &[(&str, &str, [u32; 3])] = &[
     ("gemm_mma", include_str!("msl/gemm_mma.metal"), [128, 1, 1]),
     ("gemv_q8m", include_str!("msl/gemv_q8m.metal"), [128, 1, 1]),
     ("hc_down", include_str!("msl/hc_down.metal"), [256, 1, 1]),
-    ("hc_upmix", include_str!("msl/hc_upmix.metal"), [128, 1, 1]),
+    ("hc_upmix", include_str!("msl/hc_upmix.metal"), [512, 1, 1]),
 ];
 
 /// MoltenVK's vkSetWorkgroupSizeMVK, from the libMoltenVK image the Vulkan loader has already loaded (the loader does
@@ -1374,6 +1374,13 @@ fn gemm_mma_shape() -> (usize, usize, usize) {
 
 /// Apple GPUs, opt-in: STRATA_VK_HC_MSL=1 runs a hyper-connection read (stream norms, down / inject GEMVs, up GEMV,
 /// mix and its quantization: 4 dispatches) as hc_down + hc_upmix (msl/). Read per call, like STRATA_VK_GEMV_MSL.
+/// Rows a hc_down workgroup (its R): each workgroup reads the whole stack for the norm, so more rows a workgroup
+/// means less of that. STRATA_VK_HC_R overrides it for kernel development (with a STRATA_VK_MSL_DIR source built for it).
+fn hc_down_r() -> usize {
+    static R: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *R.get_or_init(|| std::env::var("STRATA_VK_HC_R").ok().and_then(|v| v.parse().ok()).filter(|r| (1..=8).contains(r)).unwrap_or(4))
+}
+
 fn hc_msl() -> bool {
     cfg!(target_os = "macos") && std::env::var("STRATA_VK_HC_MSL").ok().as_deref() == Some("1")
 }
@@ -2299,7 +2306,7 @@ impl Backend for Vk {
         let (rows, rows2) = (down.rows, inj.rows);
         // The new inj goes to hg (free here) until hc_upmix's last workgroup copies it over the old one.
         let (out, clear) = pre.unwrap_or((0, false));
-        self.run("hc_down", &[], [(rows + rows2).div_ceil(2), nt, 1], &[&r, &norm.ptr, &xn, &down.ptr, &inj.ptr, &lo, &hg, &out, &injo, &(rows as u32), &(rows2 as u32),
+        self.run("hc_down", &[], [(rows + rows2).div_ceil(hc_down_r()), nt, 1], &[&r, &norm.ptr, &xn, &down.ptr, &inj.ptr, &lo, &hg, &out, &injo, &(rows as u32), &(rows2 as u32),
             &(n as u32), &(hc as u32), &down.scale, &inj.scale, &(1.0 / hc as f32), &eps])?;
         self.run("hc_upmix", &[], [n / 32, nt, 1], &[&lo, &up.ptr, &xn, &h, &hq, &r, &out, &injo, &hg, &cnt, &(n as u32), &(hc as u32), &(up.cols as u32),
             &(nt as u32), &up.scale, &(clear as u32)])?;
