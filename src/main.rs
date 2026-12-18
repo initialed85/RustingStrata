@@ -12,6 +12,7 @@ use rusting_strata::{config::ModelConfig, gguf::Gguf, hf, ops, ops::Sampler, qua
 use rusting_strata::chat::{Hold, Msg, Template, Think};
 use rusting_strata::vision::{self, VisionProjector};
 use serde_json::json;
+mod vision_remote;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::{collections::BTreeMap, net::{TcpListener, TcpStream}, sync::atomic::Ordering::Relaxed, path::{Path, PathBuf}, time::{Duration, Instant, SystemTime}};
 
@@ -673,6 +674,7 @@ impl Engine {
     /// The projector for `model`: the page's choice for it, else `--mmproj`, else an `mmproj*.gguf` next to it, else
     /// the model itself when it embeds the vision tower; `none` gives none.
     fn mmproj_for(&self, model: &Path) -> Option<PathBuf> {
+        if vision_remote::configured() { return None; }
         match self.aux.get(model).and_then(|a| a.0.as_ref()).or(self.mmproj.as_ref()) {
             Some(p) if p.as_os_str() == "none" => None,
             Some(p) => Some(p.clone()),
@@ -1375,8 +1377,12 @@ fn mmproj_id(mmproj: &Path) -> String {
 /// hashed with a hash that is the same on every machine and Rust version (FNV-1a), so the keys in a state file
 /// (`Prompt::cache_keys`) mean the same image on the server that imports it.
 fn image_key(mmproj: &Path, src: &str) -> u64 {
+    image_key_for(&mmproj_id(mmproj), src)
+}
+
+fn image_key_for(fingerprint: &str, src: &str) -> u64 {
     let mut h = rusting_strata::gpu_model::state_file::Fnv::default();
-    h.bytes(mmproj_id(mmproj).as_bytes());
+    h.bytes(fingerprint.as_bytes());
     h.bytes(&[0]);
     h.bytes(src.as_bytes());
     h.0
@@ -1387,6 +1393,36 @@ fn cache_grid(key: u64, grid: (usize, usize)) {
     if let Some(i) = g.iter().position(|e| e.0 == key) { g.remove(i); }
     g.push_front((key, grid));
     while g.len() > GRID_CACHE_MAX { g.pop_back(); }
+}
+
+type ImageGrids = (Vec<(usize, usize)>, Vec<u64>, Vec<Option<Vec<u8>>>);
+
+fn server_image_grids(mmproj: Option<&Path>, images: &[String], keep_raw: bool) -> anyhow::Result<ImageGrids> {
+    if !vision_remote::configured() {
+        return image_grids(mmproj.context("image input needs --mmproj")?, images, keep_raw);
+    }
+    let client = vision_remote::Client::from_env()?;
+    let mut result = (Vec::new(), Vec::new(), Vec::new());
+    for src in images {
+        let key = image_key_for(&client.fingerprint, src);
+        let grid = GRID_CACHE.lock().unwrap_or_else(|e| e.into_inner())
+            .iter().find(|(k, _)| *k == key).map(|(_, grid)| *grid);
+        let (grid, raw) = match grid {
+            Some(grid) => (grid, None),
+            None => {
+                let bytes = vision::load_bytes(src)?;
+                let (grid, embeddings) = client.encode(&bytes)?;
+                IMAGE_CACHE.lock().unwrap_or_else(|e| e.into_inner())
+                    .insert(key, grid, std::sync::Arc::new(embeddings));
+                (grid, keep_raw.then_some(bytes))
+            }
+        };
+        cache_grid(key, grid);
+        result.0.push(grid);
+        result.1.push(key);
+        result.2.push(raw);
+    }
+    Ok(result)
 }
 
 /// Compute the merged token grid `(nx, ny)` and cache hash for every image without running the vision encoder.
@@ -1501,6 +1537,40 @@ where
         if let Some((_, _, feats)) = encoded.iter().find(|e| e.0 == key) {
             out[i] = (**feats).clone();
         }
+    }
+    Ok(out)
+}
+
+fn server_encode_images<F>(
+    mmproj: Option<&Path>, images: &[String], grids: &[(usize, usize)], hashes: &[u64],
+    raw: &[Option<Vec<u8>>], needed: &[bool], reserve_vram: F,
+) -> anyhow::Result<Vec<Vec<Vec<f32>>>>
+where
+    F: FnOnce(usize, &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()>,
+{
+    if !vision_remote::configured() {
+        return encode_images_for(mmproj.context("image input needs --mmproj")?, images, grids, hashes, raw, needed, reserve_vram);
+    }
+    let client = vision_remote::Client::from_env()?;
+    let mut out = vec![Vec::new(); images.len()];
+    for (i, &key) in hashes.iter().enumerate() {
+        if !needed[i] { continue; }
+        let cached = IMAGE_CACHE.lock().unwrap_or_else(|e| e.into_inner()).get(key);
+        let (grid, embeddings) = match cached {
+            Some(hit) => hit,
+            None => {
+                let (grid, embeddings) = match raw[i].as_deref() {
+                    Some(bytes) => client.encode(bytes)?,
+                    None => client.encode(&vision::load_bytes(&images[i])?)?,
+                };
+                let embeddings = std::sync::Arc::new(embeddings);
+                IMAGE_CACHE.lock().unwrap_or_else(|e| e.into_inner())
+                    .insert(key, grid, embeddings.clone());
+                (grid, embeddings)
+            }
+        };
+        anyhow::ensure!(grid == grids[i], "remote image grid changed between prompt planning and encoding");
+        out[i] = (*embeddings).clone();
     }
     Ok(out)
 }
@@ -1881,6 +1951,20 @@ fn json_out_path(s: &str) -> Result<PathBuf, String> {
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// Serve still-image embeddings on a dedicated listener.
+    VisionEncode {
+        #[arg(long)]
+        projector: PathBuf,
+        #[arg(long)]
+        listen: String,
+        #[arg(long)]
+        vulkan: bool,
+    },
+    /// Print the projector identity used by image cache keys and state handoff.
+    VisionFingerprint {
+        #[arg(long)]
+        projector: PathBuf,
+    },
     /// Print model config and tensor type histogram.
     Info {
         #[arg(long)]
@@ -2366,6 +2450,11 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                    RUSTFLAGS=\"-C target-cpu=native\" (or x86-64-v3), or use a release binary.");
     }
     match cmd {
+        Cmd::VisionEncode { projector, listen, vulkan } => vision_remote::serve_encoder(&projector, &listen, vulkan)?,
+        Cmd::VisionFingerprint { projector } => {
+            anyhow::ensure!(!vision_remote::configured(), "remote vision clients cannot open a projector");
+            println!("{}", vision_remote::fingerprint(&projector)?);
+        }
         Cmd::Stats => {
             let f = usage_file();
             let u = serve::Usage::load(&f)?;
@@ -5268,7 +5357,7 @@ impl Drop for TempState { fn drop(&mut self) { let _ = std::fs::remove_file(&sel
 /// `image_grids` found them, and the prefix prompt (with one token past it), which holds the first
 /// `p.images.len()` of them. The request handler encodes those (`encode_images_for`) for `ImagePark`.
 struct ImagePlan {
-    mmproj: PathBuf,
+    mmproj: Option<PathBuf>,
     images: Vec<String>,
     grids: Vec<(usize, usize)>,
     hashes: Vec<u64>,
@@ -5293,7 +5382,7 @@ fn state_prefix(body: &[u8], tok: &Tokenizer, tpl: Template, e: &Engine, mmproj:
         let next = *ids.last().unwrap();
         return Ok((ids, next, json!({}), None));
     }
-    let mut req = serve::chat_request(body)?;
+    let mut req = server_chat_request(body)?;
     req.default_effort(e.reasoning_effort.as_deref());
     let (tpl, think) = tpl.with_effort(req.reasoning_effort.as_deref(), req.think);
     let (hist, next_hist, next_prompt) = tpl.handoff_texts(&req.messages, &req.tools, think.unwrap_or(e.think_default), req.preserve_thinking.unwrap_or(e.preserve_thinking));
@@ -5301,13 +5390,12 @@ fn state_prefix(body: &[u8], tok: &Tokenizer, tpl: Template, e: &Engine, mmproj:
     let (mut plan, (a, b, c)) = if images.is_empty() {
         (None, (tok.encode(&hist)?, tok.encode(&next_hist)?, tok.encode(&next_prompt)?))
     } else {
-        let mmproj = mmproj.context("image input needs --mmproj")?;
-        let (grids, hashes, raw) = image_grids(mmproj, &images, true)?;
+        let (grids, hashes, raw) = server_image_grids(mmproj, &images, true)?;
         let input = ImageInput { grids: grids.clone(), embeddings: vec![], hashes: hashes.clone() };
         let expand = |text: &str| build_image_prompt(tok, &input, &images, text);
         let (pa, pb, pc) = (expand(&hist)?, expand(&next_hist)?, expand(&next_prompt)?);
         let keys = (pa.cache_keys(&hashes), pb.cache_keys(&hashes), pc.cache_keys(&hashes));
-        (Some(ImagePlan { mmproj: mmproj.to_path_buf(), images, grids, hashes, raw, p: pb }), keys)
+        (Some(ImagePlan { mmproj: mmproj.map(Path::to_path_buf), images, grids, hashes, raw, p: pb }), keys)
     };
     let n = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
     anyhow::ensure!(n > 0 && n < b.len(), "nothing of this history is repeated by the next request's");
@@ -5322,6 +5410,17 @@ fn state_prefix(body: &[u8], tok: &Tokenizer, tpl: Template, e: &Engine, mmproj:
         info["images"] = pl.p.images.len().into();
     }
     Ok((a[..n].to_vec(), b[n], info, plan))
+}
+
+fn server_chat_request(body: &[u8]) -> anyhow::Result<serve::ChatRequest> {
+    if vision_remote::configured() {
+        let value: serde_json::Value = serde_json::from_slice(body)?;
+        let video = value["messages"].as_array().into_iter().flatten()
+            .flat_map(|m| m["content"].as_array().into_iter().flatten())
+            .any(|p| matches!(p["type"].as_str(), Some("video" | "video_url" | "input_video")));
+        anyhow::ensure!(!video, "remote vision supports still images only");
+    }
+    serve::chat_request(body)
 }
 
 /// `GET /v1/state/{id}`: stream the state file at `path` as the response.
@@ -6205,7 +6304,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
             let efforts = s.stats.lock().unwrap().efforts.clone();
             let models: Vec<_> = s.models().into_iter().map(|(id, p, n)| {
                 let unloaded = asleep.as_ref() == Some(&p);
-                json!({"id": id, "bytes": n, "image": e.mmproj_for(&p).is_some(),
+                json!({"id": id, "bytes": n, "image": vision_remote::configured() || e.mmproj_for(&p).is_some(),
                     "loaded": l.as_ref().is_some_and(|l| l.path == p) || unloaded, "unloaded": unloaded})
             }).collect();
             // The values in effect: with a model loaded, `chunk` and `mtp` include its calibration.
@@ -6320,7 +6419,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                 Some(pl) => {
                     let (t1, k) = (Instant::now(), pl.p.images.len());
                     let needed: Vec<bool> = (0..pl.images.len()).map(|i| i < k).collect();
-                    match encode_images_for(&pl.mmproj, &pl.images, &pl.grids, &pl.hashes, &pl.raw, &needed, |need, f| l.r.with_vram_room(need, f)) {
+                    match server_encode_images(pl.mmproj.as_deref(), &pl.images, &pl.grids, &pl.hashes, &pl.raw, &needed, |need, f| l.r.with_vram_room(need, f)) {
                         Ok(mut embs) => {
                             embs.truncate(k);
                             (Some(ImagePark { p: pl.p, embs, hashes: pl.hashes[..k].to_vec() }), t1.elapsed().as_secs_f64() * 1e3)
@@ -6449,15 +6548,14 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
             let Some(l) = l else { return send(&mut w, "503 Service Unavailable", json!({"error": {"message": "no model loaded", "type": "server_error"}})) };
             if anthropic_refused(&mut w, &l.r) { return Ok(()); }
             // An image the server cannot use (no projector, a URL that is not an image) gets a 400 like a malformed body.
-            let n = serve::messages_body(&body).and_then(|b| serve::chat_request(&b)).and_then(|mut req| {
+            let n = serve::messages_body(&body).and_then(|b| server_chat_request(&b)).and_then(|mut req| {
                 req.default_effort(e.reasoning_effort.as_deref());
                 let (tpl, think) = l.tpl.with_effort(req.reasoning_effort.as_deref(), req.think);
                 let prompt = tpl.render(&req.messages, &req.tools, think.unwrap_or(e.think_default), req.preserve_thinking.unwrap_or(e.preserve_thinking), true);
                 let images: Vec<String> = req.messages.iter().flat_map(|m| m.images.iter().cloned()).collect();
                 Ok(if images.is_empty() { l.tok.encode(&prompt)?.len() } else {
                     let mmproj = e.mmproj_for(&l.path);
-                    let mmproj = mmproj.as_deref().context("image input needs --mmproj")?;
-                    let (grids, hashes, _) = image_grids(mmproj, &images, false)?;
+                    let (grids, hashes, _) = server_image_grids(mmproj.as_deref(), &images, false)?;
                     let input = ImageInput { grids, embeddings: vec![], hashes };
                     build_image_prompt(l.tok, &input, &images, &prompt)?.ids.len()
                 })
@@ -6480,7 +6578,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
             let mut _live = term::Live::start();
             let (r, tok, tpl, name) = (&mut l.r, &l.tok, l.tpl, l.name.as_str());
             match r { Runner::Gpu(g) => g.owner = who.id, Runner::Slot(c) => (c.owner, c.conn) = (who.id, w.try_clone().ok()), _ => {} }
-            let mut req = match if anth { serve::messages_body(&body) } else { Ok(body.clone()) }.and_then(|b| serve::chat_request(&b)) {
+            let mut req = match if anth { serve::messages_body(&body) } else { Ok(body.clone()) }.and_then(|b| server_chat_request(&b)) {
                 Ok(q) => q,
                 Err(err) => return send(&mut w, "400 Bad Request", json!({"error": {"message": format!("{err:#}"), "type": "invalid_request_error"}})),
             };
@@ -6555,8 +6653,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                     return Ok((None, None, ids?));
                 }
                 let mmproj = e.mmproj_for(&l.path);
-                let mmproj = mmproj.as_deref().context("image input needs --mmproj")?;
-                let (grids, hashes, raw) = image_grids(mmproj, &images, true)?;
+                let (grids, hashes, raw) = server_image_grids(mmproj.as_deref(), &images, true)?;
                 let grid_only = ImageInput { grids: grids.clone(), embeddings: vec![], hashes: hashes.clone() };
                 let p = build_image_prompt(tok, &grid_only, &images, &prompt)?;
                 // The history's rows are kept for the next turn, as `chat` keeps its tokens (#143).
@@ -6568,7 +6665,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                 // Skip encoding images whose token spans are already in the KV prefix cache.
                 let cached_prefix = r.cached_image_prefix(&p.cache_keys(&hashes), keep);
                 let needed: Vec<bool> = p.images.iter().map(|s| s.start + s.n_tokens() > cached_prefix).collect();
-                let embeddings = encode_images_for(mmproj, &images, &grids, &hashes, &raw, &needed, |need, f| r.with_vram_room(need, f))?;
+                let embeddings = server_encode_images(mmproj.as_deref(), &images, &grids, &hashes, &raw, &needed, |need, f| r.with_vram_room(need, f))?;
                 let ids = p.ids.clone();
                 Ok((Some(ImageInput { grids, embeddings, hashes }), Some((p, keep)), ids))
             })() {
@@ -8376,6 +8473,7 @@ mod state_image_tests {
         tiny_gguf(&other, 2.0);
         let src = png_url(8, 8);
         assert_eq!(image_key(&a, &src), image_key(&b, &src));
+        assert_eq!(image_key(&a, &src), image_key_for(&vision_remote::fingerprint(&b).unwrap(), &src));
         assert_ne!(image_key(&a, &src), image_key(&other, &src));
         assert_ne!(image_key(&a, &src), image_key(&a, &png_url(8, 9)));
         std::fs::remove_dir_all(&dir).ok();
