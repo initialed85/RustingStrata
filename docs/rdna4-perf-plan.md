@@ -391,6 +391,12 @@ This is the biggest needle and has three workstreams that can run concurrently
 
 **1B — Mac/MoltenVK two-token / multi-row expert verify kernel**
 
+> Status (21 Dec, `rdna4-perf-mac`): the dedup premise was measured and ruled out — the verified tokens share ~0.25
+> of 16 expert slots (top-8/256), the NT=2 dedup kernel is 15% slower on the current build (register pressure), and
+> R/WG/GQ8 tuning sits at its local optimum. What landed instead: the verify down fusion (`moe_down_g` for t ≥ 2,
+> bit-identical, decode +1.2%); verify-of-2 is 1.40× a token (the 1.53× figure predates `moe_gemv_g`). Detail:
+> `macos-moltenvk-results.md` "Mac perf round".
+
 - Goal: cut Mac verify-of-2 (currently 1.53× a token) toward ~1.1–1.25× by reading
   each expert once for both tokens (and more rows for future DFlash2 / MTP depth 2),
   in the int8/f32-x `moe_gemv_q` / `moe_gemv_g` path and MSL expert kernels; then
@@ -499,6 +505,11 @@ only add what remains after rebase.
   replicate exl3's Zen 5 AVX-512 split. CPU stays for cold-expert misses.
 
 **2B — Mac prefill / expert kernel improvements**
+
+> Status (21 Dec, `rdna4-perf-mac`): the ~10% regression vs 5ca69863 was the `deltanet` scan (NC/SGS specialization
+> constants do not fold under MoltenVK — 629 → 1007 µs on a 2048 prefill); fixed by restoring the hardcoded kernel
+> for the defaults and keeping the generalized one for Intel (`deltanet_gen`). Prefill +11.6%, back at the old
+> binary's level; the remaining gap to MLX is the matrix-hardware ceiling. Detail: `macos-moltenvk-results.md`.
 
 - Goal: raise Mac prefill (486–547 tok/s @10–22k; ~232–320 @50–64k) toward MLX
   (818–868) where possible; fix expert kernels that run at half dense rate.
