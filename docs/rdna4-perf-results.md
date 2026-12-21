@@ -63,13 +63,22 @@ path under `--parallel` (Linux RX 9070 XT, Qwen4-35B-A3B-UD-Q3_K_XL, `--ctx 1310
 - Validation: release build + `cargo check --all-targets` clean; `sched_prefill_tests`
   and `parallel_mtp_are_explained` pass. Greedy determinism confirmed (same prompt
   twice -> identical output). No errors/panics over repeated 4-way runs.
-- 4-way greedy probe (~2.8k-token prompts, 128 tok out, temp 0): aggregate **54-59
-  tok/s** vs ~51 for the no-MTP parallel path — a modest gain. **Caveat:** the
-  scheduler runs each slot's spec step *serially*; there is no cross-slot batched
-  verify yet, so the large single-slot MTP win (145-149 tok/s vs 95-100) is not
-  realised at 4-way concurrency. Cross-slot batched verify needs the Phase 1A multi-row
-  kernels. Sampled rejection sampling across slots is approximate (drafts accepted
-  greedily, client samples from returned logits) — hence the opt-in/greedy focus.
+- 4-way greedy probe (~2.8k-token prompts, 128 tok out, temp 0), same binary
+  back-to-back: `--mtp 0` **65.4 tok/s** aggregate vs `--mtp 1` (serial per-slot)
+  **54.5-61.4 tok/s**. **Correction:** serial per-slot MTP under `--parallel` is a
+  ~10-15% *regression* at 4-way short-context decoding, not a gain (an earlier "+16%"
+  note compared against a different binary/sampling and was wrong). The scheduler runs
+  each slot's spec step serially (8 forwards/round) instead of one batched `step_rows`
+  forward (4 tokens/round), so at short context the batched plain step wins. The large
+  single-slot MTP win (145-149 tok/s vs 95-100, `--parallel 1`) is real but does not
+  transfer to 4-way concurrency until draft+verify are **batched across slots** in one
+  multi-row forward — i.e. Phase 1A. `STRATA_PARALLEL_MTP` stays opt-in/off by default
+  (production behaviour unchanged); the per-slot state plumbing here is the prerequisite
+  for that batching. Sampled rejection sampling across slots is also approximate (drafts
+  accepted greedily, client samples from returned logits) — a further reason it is not
+  on by default.
 
 Next for 1C: batch draft+verify across active slots in one multi-row forward (with
-1A), and wire sampled rejection sampling for the parallel path.
+1A), and wire sampled rejection sampling for the parallel path. Until then do not
+enable STRATA_PARALLEL_MTP for 4-way serving; for a single busy session prefer
+`--parallel 1 --mtp 2/3` (157-172 tok/s measured).
