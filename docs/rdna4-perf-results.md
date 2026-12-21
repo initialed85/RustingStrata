@@ -134,3 +134,33 @@ fusion only touches t ≥ 2, and mtp 0 decode is unchanged within noise.) Greedy
 byte-identical to the pre-fix build at 160/512 tokens and a ~3.5k-token prompt. Prefill is back at the old
 5ca69863 binary's level (629–650 at pp2048); the remaining gap to MLX (818–868) is the known matrix-hardware
 ceiling (no cooperative-matrix exposure through Vulkan/MoltenVK outside the native MSL kernels).
+## Phase 4: prod cutover — `c57a8b56` on both boxes (2026-12-21)
+
+Integrated `rdna4-perf-rebased` @ **`c57a8b56`** = merge of `rdna4-perf-1c` (7 commits, Linux/HIP) + `rdna4-perf-mac` (3 commits, Vulkan); zero code overlap. Pushed to the fork. Both prod boxes cut over from `5ca69863`.
+
+### Build-stamp gotcha — the Mac needed a rebuild from git (matters for every future cutover)
+
+`build.rs` stamps `STRATA_GIT_COMMIT` = `git rev-parse --short=10 HEAD`; **outside a git checkout it is `unknown`**. The state-file header carries that as `build` and **refuses a handoff between different builds** (`written by build 1.8.7+abc, this is 1.8.7+def`; only `STRATA_STATE_ANY_BUILD=1` overrides, and the handoff doc requires the same commit on both ends, docs-only commits included). The first Mac cutover rsync'd the source **without `.git`**, so that binary stamped `1.8.7+unknown` while Linux stamped `1.8.7+c57a8b56ac` — the handoff would have been **refused**. **Fix:** re-clone the fork on the Mac (`git clone --depth 1 --branch rdna4-perf-rebased git@github.com:initialed85/RustingStrata.git`) and rebuild from that real checkout → stamps `1.8.7+c57a8b56ac`. **Rule: never cut over from a `.git`-less rsync; always build from a real checkout at the target commit.** The wrong stamp is self-detecting at start: the new build saw the old `1.8.7+unknown` prompt-cache and moved it to `prompt-cache.build-1.8.7_unknown`, starting empty.
+
+### Cutover state (both boxes, verified up)
+
+| | Linux — RX 9070 XT (HIP) | Mac — M2 Max (Vulkan/MoltenVK) |
+|---|---|---|
+| Binary | `rustingstrata.c57a8b56`, ~173 MB (unstripped) | `rustingstrata.c57a8b56`, ~35 MB |
+| Build stamp | `1.8.7+c57a8b56ac` | `1.8.7+c57a8b56ac` |
+| Key flags | `--parallel 4 --mtp 0 --k q8 --v q4 --chunk 4096 --vram-margin 64 --cache-ram 8192` + `STRATA_KV_HOST=all STRATA_KV_GROW_MOE=1` | `--backend vulkan --gpu --ctx 131072 --k q8 --v q4 --parallel 1 --mtp 1 --chunk 4096 --cache-ram 8192` |
+| Launcher | `~/Projects/Home/rustingstrata/run-rustingstrata.sh` | `~/rustingstrata-live/run-rustingstrata.sh` |
+| Rollback | launcher `.bak-5ca69863-20261221`, or `STRATA_BIN=.../rustingstrata.5ca69863 ./run-rustingstrata.sh` | launcher `.bak-5ca69863-20261221`, or `STRATA_BIN=...` |
+
+Both smoke-tested (2+2 → `4`, `finish: stop`). Mac MTP live: 13/15 drafts accepted (87%), 47.2 tok/s single-slot decode. Mac `vision-encode` (mmproj, `:8089`) intentionally left on `5ca69863` — separate service, no state-handoff impact. **Paired rollback:** if either box rolls back, roll both (state files are only compatible between identical commits + `--k q8 --v q4`).
+
+### Handoff verification — both directions, status 200 (after the stamp fix)
+
+- **Linux → Mac:** `POST /v1/state/prefill` parked `70e9e1f7994df8af` (42 tok, 67.4 MB) → `POST /v1/state/{id}/push {"to":"http://192.168.11.222:8088"}` → **200**; Mac imported in 234 ms (78 MB/s). Mac log: `state file: 3 draft-head buffer(s) zeroed or dropped` — the Linux `--mtp 0` file has no head, the Mac `--mtp 1` zeroed `mtp.x/k/v` (documented-tolerated; output unaffected).
+- **Mac → Linux:** prefill parked `22af957a974aa6ba` (36 tok) → push to `http://192.168.11.128:8088` → **200**; Linux imported in 162 ms (83 MB/s). The Mac's `--mtp 1` head buffers were **dropped** on the `--mtp 0` Linux box (lossless for the main model).
+
+KV (`q8`/`q4`), the weights fingerprint (same GGUF on both boxes), and parts all agree; backend HIP↔Vulkan is not checked by design. Both boxes are state-compatible for `/v1/state`.
+
+### Roadmap disposition (final)
+
+Landed in `c57a8b56`: **1B** (Mac deltanet scan fix +11.6% prefill, verify down-expert fusion, bit-identical), **1C** (MTP-under-`--parallel` plumbing, gated behind `STRATA_PARALLEL_MTP`, off by default), **2A** (Linux prefill already exl3-class ~2500-2750; WMMA QSA-gather sized 3.13x isolated → ~+13-15% prefill, gated behind `--v q8`, runtime flip available), **2B** (Mac prefill gap closed). **Retired on measurement:** 1A (4-way decode is overhead-bound, structural ~206 tok/s; batched MTP parity-at-best; collision grouping negligible) and 3 (DFlash2 dominated by MTP at every concurrency). MTP stays a 1× tool: Mac prod `--mtp 1`, Linux prod `--mtp 0 --parallel 4`.
