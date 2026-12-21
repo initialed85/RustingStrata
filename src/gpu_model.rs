@@ -712,8 +712,9 @@ struct MtpHead {
     head_norm: Option<GpuTensor>, hc_head: Option<HcRead>,
     worker: Option<CpuWorker>, step_buf: Buf, emb: Buf, eh: Buf, x: Buf, pos: usize,
     eagle: Option<Eagle3Gpu>,
-    /// Row 0 of the main model's `x` (or `eagle.cur_g`) at `save_state`.
-    saved_x: Buf,
+    /// Row 0 of the main model's `x` (or `eagle.cur_g`) at `save_state`, one buffer per slot (indexed by `cur`): a
+    /// slot's saved state holds its own hidden row, so restoring one slot does not read another's.
+    saved_x: Vec<Buf>,
     /// Accepted drafts of the last `spec_step` whose draft head entries (from the main model's hidden rows 0..) are
     /// still to be written; the next `spec_step` writes them in its first draft pass.
     pend: Vec<u32>,
@@ -832,7 +833,13 @@ fn adaptive_pause_after_miss(hits12: u32, hits6: u32, partially_resident: bool, 
 /// What a slot keeps while another slot is current (`use_slot`): the `GpuModel` fields of the same names.
 #[derive(Default)]
 struct Seq { pos: usize, rope: i32, saved: Vec<(Buf, Buf)>, saved_pos: usize, saved_ids: Vec<u32>, saved_owner: u64, sys: Option<Stash>, sys_owner: u64, reply_kept: bool,
-             ple_prev: [i64; 2], saved_ple_prev: [i64; 2], ple_undo: ([i64; 2], Vec<u32>) }
+             ple_prev: [i64; 2], saved_ple_prev: [i64; 2], ple_undo: ([i64; 2], Vec<u32>),
+             /// MTP draft head state for this slot while another slot is current (`use_slot`): the draft head's
+             /// position, pending accepted drafts, adaptive-depth window and shortlist counters are per sequence, so a
+             /// speculative step on one slot does not disturb another's. `saved_x` (the main model's row 0 at
+             /// `save_state`) is indexed by slot in `MtpHead::saved_x` instead.
+             mtp_pos: usize, mtp_pend: Vec<u32>, mtp_adapt_window: u16, mtp_adapt_skip: u8, mtp_sel_row: usize,
+             mtp_short_oob: u64, mtp_use_short: bool }
 
 /// See `GpuModel::sys`.
 type Stash = (Vec<Vec<u8>>, usize, [i64; 2], Vec<u32>);
@@ -1170,7 +1177,10 @@ impl<'a> GpuModel<'a> {
         if gpus.len() == 1 {
             let g = gpus.into_iter().next().unwrap();
             let margin = vram_margin[0];
-            let (kk, nn) = if ns > 1 { (0, ns) } else { (k, 1) };
+            // STRATA_PARALLEL_MTP makes the MTP head per-slot (its KV is a per-slot Vec and `use_slot` swaps the
+            // draft state), so the head loads for every slot here too; `k` is already 0 unless that flag is set
+            // (resolve_flags zeroes --mtp under --parallel without it), so default --parallel N --mtp 0 is unchanged.
+            let (kk, nn) = if ns > 1 { (k, ns) } else { (k, 1) };
             return Self::load_part(m, g, ctx, chunk, margin, kk, start..n, nn, auto);
         }
         let rates = gpus.iter().map(|g| copy_rate(g.as_ref())).collect::<anyhow::Result<Vec<_>>>()?;
@@ -1625,7 +1635,7 @@ impl<'a> GpuModel<'a> {
                     x: gpu.zeros::<f32>(TMAX * c.n_embd)?,
                     pos: 0,
                     eagle: Some(eg),
-                    saved_x: gpu.zeros::<f32>(c.n_embd)?,
+                    saved_x: (0..ns).map(|_| gpu.zeros::<f32>(c.n_embd)).collect::<anyhow::Result<_>>()?,
                     pend: vec![],
                     adapt_window: 0x0FFF,
                     adapt_skip: 0,
@@ -1652,7 +1662,7 @@ impl<'a> GpuModel<'a> {
                     x: gpu.zeros::<f32>(TMAX * hcn * c.n_embd)?,
                     pos: 0,
                     eagle: None,
-                    saved_x: gpu.zeros::<f32>(hcn * c.n_embd)?,
+                    saved_x: (0..ns).map(|_| gpu.zeros::<f32>(hcn * c.n_embd)).collect::<anyhow::Result<_>>()?,
                     pend: vec![],
                     adapt_window: 0x0FFF,
                     adapt_skip: 0,
@@ -1873,7 +1883,7 @@ impl<'a> GpuModel<'a> {
         } else { None };
         // Each slot's `save_state` copy, before the expert plan so that it leaves room for them (one slot allocates it
         // at its first `save_state`).
-        let mut seqs: Vec<Seq> = (0..ns).map(|_| Seq { ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), ..Default::default() }).collect();
+        let mut seqs: Vec<Seq> = (0..ns).map(|_| Seq { ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), mtp_adapt_window: 0x0FFF, ..Default::default() }).collect();
         if ns > 1 { for q in &mut seqs { q.saved = alloc_saved(&*gpu, &layers, true)?; } }
         let saved = std::mem::take(&mut seqs[0].saved);
         // `step_batch` covers plain dense attention models in one part; the rest decode `STEP_ROWS` rows a forward.
@@ -2369,6 +2379,10 @@ impl<'a> GpuModel<'a> {
     /// Slots (`load_slots`).
     pub fn slots(&self) -> usize { self.seqs.len() }
 
+    /// Whether an MTP draft head is loaded (any part). Under `--parallel` with STRATA_PARALLEL_MTP the scheduler runs
+    /// a per-slot speculative step instead of the batched plain step (`step_rows` requires no MTP head).
+    pub fn has_mtp(&self) -> bool { self.parts().any(|p| p.mtp.is_some()) }
+
     /// Make slot `s` current: `prefill`, `prefill_cached`, `step`, `reset` and the rest then use its state.
     pub fn use_slot(&mut self, s: usize) {
         if let Some(n) = self.next.as_mut() { n.use_slot(s); }
@@ -2386,6 +2400,17 @@ impl<'a> GpuModel<'a> {
         std::mem::swap(&mut self.ple_prev, &mut q.ple_prev);
         std::mem::swap(&mut self.saved_ple_prev, &mut q.saved_ple_prev);
         std::mem::swap(&mut self.ple_undo, &mut q.ple_undo);
+        // The MTP draft head's per-sequence state travels with the slot too, so a speculative step on one slot does
+        // not read or write another's draft position, pending drafts or adaptive-depth counters.
+        if let Some(h) = self.mtp.as_mut() {
+            std::mem::swap(&mut h.pos, &mut q.mtp_pos);
+            std::mem::swap(&mut h.pend, &mut q.mtp_pend);
+            std::mem::swap(&mut h.adapt_window, &mut q.mtp_adapt_window);
+            std::mem::swap(&mut h.adapt_skip, &mut q.mtp_adapt_skip);
+            let mut v = h.sel_row.get(); std::mem::swap(&mut v, &mut q.mtp_sel_row); h.sel_row.set(v);
+            let mut v = h.short_oob.get(); std::mem::swap(&mut v, &mut q.mtp_short_oob); h.short_oob.set(v);
+            let mut v = h.use_short.get(); std::mem::swap(&mut v, &mut q.mtp_use_short); h.use_short.set(v);
+        }
         self.seqs[self.cur] = q;
         self.cur = s;
     }
@@ -3202,7 +3227,7 @@ impl<'a> GpuModel<'a> {
         }
         if let Some(h) = &self.mtp {
             let src = h.eagle.as_ref().map_or(&self.x, |e| &e.cur_g);
-            g.dtod(src, 0, &h.saved_x, 0, h.saved_x.len())?;
+            g.dtod(src, 0, &h.saved_x[self.cur], 0, h.saved_x[self.cur].len())?;
         }
         if let Some(pr) = &self.ple_ring { let (r, sr) = &pr[self.cur]; g.dtod(r, 0, sr, 0, r.len())?; }
         if let Some(q) = &self.qsa { let (r, sr) = (&q.ring[self.cur], &q.saved[self.cur]); g.dtod(r, 0, sr, 0, r.len())?; }
@@ -3298,7 +3323,7 @@ impl<'a> GpuModel<'a> {
         let t = self.tail();
         if let Some(h) = t.mtp.as_ref().filter(|_| row > 0) {
             let src = h.eagle.as_ref().map_or(&t.x, |e| &e.cur_g);
-            t.gpu.dtod(src, 4 * row * t.row_width(), &h.saved_x, 0, h.saved_x.len())?;
+            t.gpu.dtod(src, 4 * row * t.row_width(), &h.saved_x[t.cur], 0, h.saved_x[t.cur].len())?;
         }
         Ok(())
     }
@@ -3306,7 +3331,7 @@ impl<'a> GpuModel<'a> {
     /// The buffers `save_state` fills.
     fn slot(&self) -> Vec<&Buf> {
         let mut v: Vec<&Buf> = self.saved.iter().flat_map(|(c, s)| [c, s]).collect();
-        v.extend(self.mtp.as_ref().map(|h| &h.saved_x));
+        v.extend(self.mtp.as_ref().map(|h| &h.saved_x[self.cur]));
         v.extend(self.ple_ring.as_ref().map(|pr| &pr[self.cur].1));
         v.extend(self.qsa.as_ref().map(|q| &q.saved[self.cur]));
         v
@@ -4029,7 +4054,7 @@ impl<'a> GpuModel<'a> {
         // The draft head's entries before the saved position are still the ones its prompt fill wrote (see `mtp_synced`).
         if let Some(h) = self.mtp.as_mut() {
             let dst = h.eagle.as_ref().map_or(&self.x, |e| &e.cur_g);
-            g.dtod(&h.saved_x, 0, dst, 0, h.saved_x.len())?;
+            g.dtod(&h.saved_x[self.cur], 0, dst, 0, h.saved_x[self.cur].len())?;
             h.pos = self.pos.saturating_sub(1);
             h.pend.clear();
             h.adapt_window = 0x0FFF;
@@ -4928,6 +4953,23 @@ impl<'a> GpuModel<'a> {
     /// Speculative decode with MTP or DFlash. `t` is the next token (picked from the last logits), predicted by hidden row `row`.
     /// Drafts `k` tokens after `t`, verifies [t, drafts..] in one forward and keeps the drafts up to the first one the
     /// main model rejects (`rollback`). Greedy picks the target's argmax of the verify forward, which can differ from plain
+    /// One speculative step for slot `slot` under `--parallel` with STRATA_PARALLEL_MTP: makes `slot` current, drafts
+    /// and verifies greedily (the draft head's per-slot state follows the slot, see `use_slot`), and returns the kept
+    /// tokens `[t, d_1..d_n]`, the greedy next token after them, and the logits of the last kept row so a sampled
+    /// client can pick its own next token. The kept tokens are already committed to `slot`'s state; the caller emits
+    /// `toks[1..]` and feeds the next token. Greedy acceptance is exact; a sampled client picking from the returned
+    /// logits is an approximation (the drafts were accepted greedily), which is why this path is opt-in.
+    pub fn spec_step_slot(&mut self, slot: usize, t: u32, want_logits: bool) -> anyhow::Result<(Vec<u32>, u32, Vec<f32>)> {
+        self.use_slot(slot);
+        let mut smp = Sampler::greedy();
+        let (toks, next, n) = self.spec_step(t, 0, &mut smp)?;
+        let logits = if want_logits {
+            let tl = self.tail();
+            tl.gpu.get::<f32>(&tl.logits, n as usize * tl.m.cfg.n_vocab, tl.m.cfg.n_vocab)?
+        } else { vec![] };
+        Ok((toks, next, logits))
+    }
+
     /// `step` decoding at a near tie (other kernels, adaptive draft length); sampling keeps the exact target distribution.
     pub fn spec_step(&mut self, t: u32, row: usize, smp: &mut Sampler) -> anyhow::Result<(Vec<u32>, u32, usize)> {
         if self.tail().dflash.is_some() {

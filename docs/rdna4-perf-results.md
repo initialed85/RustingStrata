@@ -47,6 +47,42 @@ Remaining Mac prefill gap ~10% vs old binary (579 vs 650 at pp 2048) — investi
 `rms_norm`/tile2/gemm_mma changes); decode is at parity/better. Mac vision-encode LaunchAgent
 `local.rustingstrata.vision` remains loaded by launchd; serve prod was stopped for testing.
 
+## Phase 1C progress — MTP under `--parallel` (branch `rdna4-perf-1c`, 2026-12-21)
+
+Implements per-slot MTP draft state and a `STRATA_PARALLEL_MTP=1` greedy speculative
+path under `--parallel` (Linux RX 9070 XT, Qwen4-35B-A3B-UD-Q3_K_XL, `--ctx 131072
+--k q8 --v q4 --chunk 4096`, dev server `:18088`).
+
+- Per-slot: `MtpHead` pos/pend/adaptive-window/shortlist/sel_row now travel with the
+  slot (`Seq`/`use_slot`); `saved_x` is one buffer per slot. `GpuModel::spec_step_slot`
+  drafts+verifies one slot greedily and returns kept drafts, the greedy next token and
+  the last row's logits.
+- `resolve_flags`/load accept `--mtp` with `--parallel` behind the env flag; the
+  scheduler runs per-slot spec steps instead of `step_rows` (which requires no MTP
+  head). `Job::Step`/`Client::step` carry the kept drafts; `decode()` emits them.
+- Validation: release build + `cargo check --all-targets` clean; `sched_prefill_tests`
+  and `parallel_mtp_are_explained` pass. Greedy determinism confirmed (same prompt
+  twice -> identical output). No errors/panics over repeated 4-way runs.
+- 4-way greedy probe (~2.8k-token prompts, 128 tok out, temp 0), same binary
+  back-to-back: `--mtp 0` **65.4 tok/s** aggregate vs `--mtp 1` (serial per-slot)
+  **54.5-61.4 tok/s**. **Correction:** serial per-slot MTP under `--parallel` is a
+  ~10-15% *regression* at 4-way short-context decoding, not a gain (an earlier "+16%"
+  note compared against a different binary/sampling and was wrong). The scheduler runs
+  each slot's spec step serially (8 forwards/round) instead of one batched `step_rows`
+  forward (4 tokens/round), so at short context the batched plain step wins. The large
+  single-slot MTP win (145-149 tok/s vs 95-100, `--parallel 1`) is real but does not
+  transfer to 4-way concurrency until draft+verify are **batched across slots** in one
+  multi-row forward — i.e. Phase 1A. `STRATA_PARALLEL_MTP` stays opt-in/off by default
+  (production behaviour unchanged); the per-slot state plumbing here is the prerequisite
+  for that batching. Sampled rejection sampling across slots is also approximate (drafts
+  accepted greedily, client samples from returned logits) — a further reason it is not
+  on by default.
+
+Next for 1C: batch draft+verify across active slots in one multi-row forward (with
+1A), and wire sampled rejection sampling for the parallel path. Until then do not
+enable STRATA_PARALLEL_MTP for 4-way serving; for a single busy session prefer
+`--parallel 1 --mtp 2/3` (157-172 tok/s measured).
+
 ## Linux Phase 1A/2A findings (measured, RX 9070 XT / Qwen4-35B-A3B-UD-Q3_K_XL, rebased base, temp 0)
 
 ### 4-way decode is structural ~206 tok/s (overhead-bound, NOT bandwidth-bound)
