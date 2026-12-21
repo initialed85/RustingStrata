@@ -511,7 +511,7 @@ enum Runner<'a> { Cpu(&'a Model<'a>, State), Gpu(Box<GpuModel<'a>>), Slot(Client
 
 impl Runner<'_> {
     fn step(&mut self, t: u32) -> anyhow::Result<Vec<f32>> {
-        match self { Runner::Cpu(m, st) => Ok(m.step(st, t)), Runner::Gpu(g) => g.step(t), Runner::Slot(c) => Ok(c.step(t, true)?.1), Runner::Own(_) => anyhow::bail!("step on a model outside the main engine") }
+        match self { Runner::Cpu(m, st) => Ok(m.step(st, t)), Runner::Gpu(g) => g.step(t), Runner::Slot(c) => Ok(c.step(t, true)?.2), Runner::Own(_) => anyhow::bail!("step on a model outside the main engine") }
     }
     /// Feed a prompt; returns the logits after its last token.
     fn prefill(&mut self, ts: &[u32]) -> anyhow::Result<Vec<f32>> {
@@ -1069,7 +1069,10 @@ impl Engine {
             unsafe { std::env::remove_var("STRATA_SPEC_SNAP") };
         }
         let mut mtp = mtp;
-        let (ns, k) = if self.parallel > 1 { (self.parallel, 0) } else { (1, mtp) };
+        // With STRATA_PARALLEL_MTP=1 the MTP head loads for every slot and the scheduler runs a per-slot greedy
+        // speculative step (see `Sched::run`); otherwise several slots decode without drafts, as before.
+        let par_mtp = self.parallel > 1 && std::env::var_os("STRATA_PARALLEL_MTP").is_some_and(|v| v != "0");
+        let (ns, k) = if self.parallel > 1 { (self.parallel, if par_mtp { mtp } else { 0 }) } else { (1, mtp) };
         // `--rpc`: the workers load the first layers, this machine the rest. Once: a local retry below keeps them.
         let (remotes, start, split) = if self.rpc.is_empty() {
             // The layer split: `--split`, else the one `calibrate` measured as fastest for these devices, else by free VRAM.
@@ -1945,7 +1948,10 @@ fn resolve_flags(gpu: bool, parallel: usize, mtp: usize, n_nextn: usize) -> anyh
         if mtp > 0 { notes.push(format!("--mtp {mtp}: requires --gpu: decoding without drafts")); }
         return Ok((notes, p, 0));
     }
-    if p > 1 && mtp > 0 {
+    // MTP with several slots is experimental (STRATA_PARALLEL_MTP=1): each slot keeps its own draft-head state and
+    // the scheduler runs a per-slot greedy speculative step instead of the batched plain step. Sampled rejection
+    // sampling across slots is not wired here yet, so this is for greedy/coding clients.
+    if p > 1 && mtp > 0 && !std::env::var_os("STRATA_PARALLEL_MTP").is_some_and(|v| v != "0") {
         notes.push(format!("--parallel {p} and --mtp {mtp}: not supported together, decoding without MTP drafts"));
         return Ok((notes, p, 0));
     }
@@ -5546,14 +5552,24 @@ fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut log
             }
             // Greedy without MTP: the argmax on the GPU, so only the token id is copied back, not the logits.
             Runner::Gpu(g) if free && smp.temp <= 0.0 => { ahead = Some(g.step_greedy(next)?); vec![next] }
-            // `--parallel`: a slot's step waits for the scheduler, which may prefill other prompts first, so the token
-            // is emitted before it is fed (else every request's first token waits for all queued prefills).
+            // `--parallel`: the slot's step waits for the scheduler, which may prefill other prompts first. With an MTP
+            // head loaded (STRATA_PARALLEL_MTP) the step also drafts and verifies, so it answers the kept drafts, the
+            // greedy next token and the last row's logits; the client emits the drafts and picks the next token (sampling
+            // from the logits when the request is sampled). Without MTP it answers a plain step.
+            Runner::Slot(c) if c.mtp => {
+                let (mtoks, mnext, mlogits) = c.step(next, true)?;
+                ahead = if smp.temp <= 0.0 { Some(mnext) } else { Some(smp.pick(&mlogits)? as u32) };
+                mtoks
+            }
+            // `--parallel` without MTP: a slot's step waits for the scheduler, which may prefill other prompts first,
+            // so the token is emitted before it is fed (else every request's first token waits for all queued prefills).
             Runner::Slot(_) => { feed = true; vec![next] }
             _ => { logits = r.step(next)?; vec![next] }
         };
         fed.extend_from_slice(&toks);
         macro_rules! feed { () => { if std::mem::take(&mut feed) { match r {
-            Runner::Slot(c) if free && smp.temp <= 0.0 => ahead = Some(c.step(next, false)?.0),
+            Runner::Slot(c) if !c.mtp && free && smp.temp <= 0.0 => ahead = Some(c.step(next, false)?.1),
+            Runner::Slot(_) => {},
             _ => logits = r.step(next)?,
         } } } }
         for t in toks.into_iter().skip(first as usize) {
@@ -5966,7 +5982,10 @@ enum Job {
     /// `prefill_image_with` in a free slot, answered as `Chat`.
     Image { p: vision::Prompt, embs: Vec<Vec<Vec<f32>>>, hashes: Vec<u64>, sys: usize, keep: usize, owner: u64, gone: std::sync::Arc<std::sync::atomic::AtomicBool>, back: std::sync::mpsc::Sender<anyhow::Result<(Vec<f32>, usize, usize, Instant)>> },
     /// One decode step in a slot the request holds; answers the greedy next token and the logits if `logits`.
-    Step { slot: usize, token: u32, logits: bool, back: std::sync::mpsc::Sender<anyhow::Result<(u32, Vec<f32>)>> },
+    /// One decode step in a slot the request holds. Answers the tokens to emit (the input token plus any MTP drafts
+    /// accepted this step), the next token to feed, and the logits of the last row when `logits` (a plain step answers
+    /// `([token], token, logits)`; a STRATA_PARALLEL_MTP speculative step answers its kept drafts).
+    Step { slot: usize, token: u32, logits: bool, back: std::sync::mpsc::Sender<anyhow::Result<(Vec<u32>, u32, Vec<f32>)>> },
     /// The request is done with its slot.
     Done(usize),
     /// `POST /slots/{id}` (`slot_action`), refused while a request holds the slot.
@@ -6199,7 +6218,8 @@ fn slot_action(g: &mut GpuModel, id: usize, action: &str, file: Option<(String, 
 /// A request's handle on the model under `--parallel`; dropping it frees the slot.
 /// `conn` is the request's connection, watched while the chat waits for a slot; `started` is when the model took
 /// the chat, after that wait.
-struct Client { tx: std::sync::mpsc::Sender<Job>, slot: Option<usize>, owner: u64, conn: Option<TcpStream>, started: Option<Instant> }
+struct Client { tx: std::sync::mpsc::Sender<Job>, slot: Option<usize>, owner: u64, conn: Option<TcpStream>, started: Option<Instant>, /// The loaded model has an MTP head (STRATA_PARALLEL_MTP): the slot's step drafts and verifies.
+    mtp: bool }
 
 impl Client {
     fn chat(&mut self, ids: &[u32], sys: usize, keep: usize) -> anyhow::Result<(Vec<f32>, usize)> {
@@ -6232,7 +6252,7 @@ impl Client {
         (self.slot, self.started) = (Some(s), Some(started));
         Ok((logits, reused))
     }
-    fn step(&mut self, token: u32, logits: bool) -> anyhow::Result<(u32, Vec<f32>)> {
+    fn step(&mut self, token: u32, logits: bool) -> anyhow::Result<(Vec<u32>, u32, Vec<f32>)> {
         let slot = self.slot.context("step before chat")?;
         let (back, r) = std::sync::mpsc::channel();
         self.tx.send(Job::Step { slot, token, logits, back }).map_err(|_| anyhow::anyhow!("model gone"))?;
@@ -6255,7 +6275,7 @@ struct Sched {
     who: Vec<u64>,
     /// Chat jobs waiting for a free slot, and decode steps waiting for a forward (since the first came).
     chats: std::collections::VecDeque<Job>,
-    steps: Vec<(usize, u32, bool, std::sync::mpsc::Sender<anyhow::Result<(u32, Vec<f32>)>>)>,
+    steps: Vec<(usize, u32, bool, std::sync::mpsc::Sender<anyhow::Result<(Vec<u32>, u32, Vec<f32>)>>)>, 
     since: Option<Instant>,
     /// `Job::Slot`s, run before the next prefill.
     slot_jobs: Vec<Job>,
@@ -6336,9 +6356,18 @@ impl Sched {
         // Shifted image slots and architectures without batched decode use the single-slot forward. The scheduler
         // may still serve multiple requests, interleaving their independent slot states.
         let (lone, mut batch): (Vec<_>, Vec<_>) = batch.into_iter().partition(|b| g.serial_decode_only() || g.slot_shifted(b.0));
+        // STRATA_PARALLEL_MTP: the MTP head is loaded for every slot, so a plain batched step (which requires no MTP
+        // head) is not available. Each slot runs its own greedy speculative step instead; the kept drafts ride back
+        // with the step so the client emits them. Sampled clients pick their next token from the returned logits.
+        if g.has_mtp() {
+            for (sl, token, want, back) in lone.into_iter().chain(batch) {
+                let _ = back.send(g.spec_step_slot(sl, token, want).map(|(toks, next, logits)| (toks, next, logits)));
+            }
+            return;
+        }
         for (sl, token, want, back) in lone {
             g.use_slot(sl);
-            let _ = back.send(g.step(token).map(|l| (rusting_strata::ops::argmax(&l) as u32, if want { l } else { vec![] })));
+            let _ = back.send(g.step(token).map(|l| (vec![token], rusting_strata::ops::argmax(&l) as u32, if want { l } else { vec![] })));
         }
         // A slot whose KV cannot grow for its token (no VRAM left) fails alone, not the whole forward.
         batch.retain(|b| match g.kv_step(b.0) { Ok(()) => true, Err(err) => { let _ = b.3.send(Err(err)); false } });
@@ -6353,7 +6382,7 @@ impl Sched {
         }
         let rows: Vec<_> = batch.iter().map(|b| (b.0, b.1, b.2)).collect();
         match if big { g.step_batch(&rows) } else { g.step_rows(&rows) } {
-            Ok(rows) => for (b, l) in batch.into_iter().zip(rows) { let _ = b.3.send(Ok(l)); },
+            Ok(rows) => for (b, (t, l)) in batch.into_iter().zip(rows) { let _ = b.3.send(Ok((vec![t], t, l))); },
             Err(err) => for b in batch { let _ = b.3.send(Err(serve::copy_err(&err))); },
         }
     }
@@ -6445,9 +6474,10 @@ impl Serving {
                         Ok((c, q, i, hold)) => {
                             live.fetch_add(1, Relaxed);
                             let (tx, tok, tpl, jinja, name, target, next, live, last) = (tx.clone(), &**tok, *tpl, *jinja, name.clone(), target.clone(), &next, &live, &last);
+                            let mtp_head = g.has_mtp();
                             sc.spawn(move || {
                                 let chat = self.wants_model(&q);
-                                let mut l = Loaded { r: Runner::Slot(Client { tx, slot: None, owner: 0, conn: None, started: None }), tok, tpl, jinja, name, target };
+                                let mut l = Loaded { r: Runner::Slot(Client { tx, slot: None, owner: 0, conn: None, started: None, mtp: mtp_head }), tok, tpl, jinja, name, target };
                                 let mut nx = None;
                                 // A panic still gives back the counts below, so the model thread can switch models.
                                 let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handle(c, q, Some(&mut l), e, self, i, &mut nx)))
