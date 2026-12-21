@@ -3,13 +3,11 @@
 Status: **plan only, not started** (both GPUs are busy serving; edit/bench work waits for
 Ed's go-ahead).
 
-- Current live base: `5ca69863` (`vision-on-mac`), the commit both live servers run today.
-- Planning branch: `rdna4-perf` (branched from `vision-on-mac`; holds this plan only).
-- **Pre-flight target base: `origin/main` at `580833b7` (2026-12-21).** Phase 0.0 is a
-  mandatory rebase/reconcile onto mainline before any feature work: the fork is 10 days
-  and ~375 upstream commits behind, and upstream has landed overlapping features
-  (DFlash2, QSA/WMMA HIP kernels, Vulkan QSA skip, host KV, etc.). Feature work starts
-  from the reconciled base, not the stale `5ca69863` stack.
+- Live base (both servers today): `5ca69863` (`vision-on-mac`), untouched while this work is staged.
+- **Rebased working base: `rdna4-perf-rebased`**, cut from `rdna4-perf` and merged with
+  frozen upstream `origin/main` = `580833b7` (2026-12-21), resolution commit `74d32029`.
+  Freeze ref: local branch `upstream-freeze-580833b7`. Local release build passes; feature
+  work starts here, not on the stale `5ca69863` stack.
 - Why state compatibility still matters: both Linux and macOS hand KV state files
   between servers, and `state_file::Header` carries the build hash, KV types and weight
   identity. Every cutover milestone must be built and rolled out to **both** boxes
@@ -106,6 +104,44 @@ rewrote large parts of the same files):
 Likely cost: one focused pass through 18 overlapping conflict files (about a day),
 plus rebuilds/tests on both boxes — cheaper than running duplicate DFlash2/HIP/Vulkan
 work on the old base.
+
+**Phase 0.0 execution record (done 2026-12-21, local only):**
+
+- Chose the fallback merge shape for speed/safety: `rdna4-perf-rebased` keeps the plan
+  commits and fork history, with one `--no-ff` merge of `580833b7` (commit `74d32029`).
+  Conflict resolution touched 36 hunks in `src/backend.rs`, `src/chat.rs`,
+  `src/gpu_model.rs`, `src/main.rs`, `src/serve.rs`, `src/hip/mod.rs`, `src/testutil.rs`,
+  `src/vulkan/mod.rs`, `src/vulkan/shaders/{gemv_q,rms_norm}.comp`, plus 8 rebuilt
+  `src/vulkan/spv/*.spv` binaries.
+- Key reconciliation decisions:
+  - Adopted upstream `SPV_NOFP64` (`*_nofp64.spv`) + 32-lane subgroup support; removed
+    fork `src/vulkan/spv_nof64/` and `tools/gen_spirv_nof64.sh`. All 92 shaders compile
+    cleanly with `tools/gen_spirv.sh`.
+  - Dropped fork's opt-in `gemv_q` ROWS specialization in favour of upstream's `SPLIT`
+    variant in `gemv_q.comp`; dropped fork `gemvq2_silu_n` in favour of upstream
+    `gemvq2_silu(..., xq, nt)` (Vulkan override uses `gemv_g` when `xq == 0`, otherwise
+    falls back). Keep fork `hc_read_fused` / MSL fast paths, arena/UMA, Apple kernels,
+    tile2/`gemm_mma`/`gemm_f_dp2`.
+  - Remote vision adapted onto upstream's `Media`/video path: `server_media_grids` /
+    `server_encode_images` serve still images remotely and reject video when remote vision
+    is configured; local path keeps upstream video support. State prefill/ImagePlan use
+    `Media`; `/v1/state` auth now coexists with upstream `/slots`.
+  - State handoff (format 2, `/v1/state`, state prefill/images, remote vision), MTP
+    QSA-cell/prof/adaptive/frequency-vocab and fork perf fixes preserved; upstream
+    DFlash2/DSpark/Muse Glimmer/Nano/NemoChonk/DeepSeek host prefill/Jinja/RPC and new
+    HIP/Vulkan kernel work inherited.
+  - `Sched::take` split into `take_on` so scheduler tests stay GPU-free. Known follow-up:
+    `state_prefix` still renders via built-in `Template` (no Jinja); if we ever run with
+    `--jinja`/`--chat-template`, state handoff prefix rendering needs the Jinja path.
+- Local validation (no live changes, no GPU benchmarks):
+  - `cargo check --all-targets` (dev, all targets): OK (warnings only).
+  - `cargo build --release` in `/home/edward/src/RustingStrata-rebased`: OK, binary
+    `target/release/rustingstrata` (165 MB).
+  - `cargo test --test backend spirv_is_fresh` OK (42 s); `shared_memory_matches_the_committed_spirv`
+    OK; `glsl_tables_are_fresh` OK; `cargo test --bin rustingstrata state_image_tests` 2 passed
+    (model-dependent test skipped without `STRATA_MODEL`); `sched_prefill_tests` 2 passed.
+  - **Not yet done:** macOS build/check, actual model GPU runs on both boxes, state-handoff
+    roundtrip on the new base, re-baselining. Live binaries remain `5ca69863` until then.
 
 ## 1. Objectives and success targets
 
@@ -657,10 +693,10 @@ without explicit merge sequencing.
 
 ## 9. Immediate next actions when Ed says go
 
-1. Phase 0.0 first (CPU/builds): freeze upstream `580833b7`, create
-   `rdna4-perf-rebased` from it, replay fork feature groups G1–G5, drop superseded
-   commits, resolve the 18-file conflict set, test; this can start without GPU time.
-2. Once Linux/Mac GPUs are free: build/validate the rebased base on both boxes, run
+1. ~~Phase 0.0~~ done locally on `rdna4-perf-rebased` (`74d32029`); local Linux release
+   build/tests pass. Still to validate on Mac before it becomes the base.
+2. Once Linux/Mac GPUs are free: build/validate the rebased base on both boxes
+   (`cargo check`/release on Mac; model smoke test + state handoff roundtrip), run
    Phase 0 probes per machine (`hip-kernels` + `mac-kernels`), capture new baselines
    in the results doc; decide whether `STRATA_BATCH_MIN` / chunk changes give free wins.
 3. Kick off Phase 1A/1B/1C in parallel subagents on isolated worktrees off the
