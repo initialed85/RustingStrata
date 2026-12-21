@@ -72,7 +72,7 @@ fn vulkan_gemv_q8m_matches_gemv_g() {
                     let yb = g.zeros::<f32>(nt * rows2.max(1)).unwrap();
                     match &b {
                         None => g.gemvq(&a, x.addr(), cols, 0, ya.addr(), rows, nt).unwrap(),
-                        Some(b) if silu => assert!(g.gemvq2_silu_n(&a, b, x.addr(), cols, ya.addr(), yb.addr(), nt, 0.5).unwrap()),
+                        Some(b) if silu => assert!(g.gemvq2_silu(&a, b, x.addr(), 0, ya.addr(), yb.addr(), 0.5, nt).unwrap()),
                         Some(b) => g.gemvq2(&a, b, x.addr(), cols, 0, ya.addr(), yb.addr(), nt).unwrap(),
                     }
                     let mut v = common::down::<f32>(g, &ya);

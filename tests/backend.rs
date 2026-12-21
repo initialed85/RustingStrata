@@ -26,6 +26,40 @@ fn memory_ops_round_trip() {
     }
 }
 
+/// `alloc_host_gpu_reads`: host memory the GPU reads over PCIe (HIP: non-coherent) has a device address and
+/// round-trips through `htod`/`dtoh`.
+#[test]
+fn host_cache_gpu_reads_round_trip() {
+    for (bk, g) in common::backends() {
+        let len = 1 << 20;
+        let Ok(b) = g.alloc_host_gpu_reads(len) else { eprintln!("{bk}: no host allocation"); continue };
+        let src: Vec<u8> = (0..len).map(|i: usize| (i.wrapping_mul(31) ^ (i >> 8)) as u8).collect();
+        g.htod(&src, &b, 0).unwrap();
+        let mut dst = vec![0u8; len];
+        g.dtoh(&b, 0, &mut dst).unwrap();
+        assert_eq!(dst, src, "{bk}");
+    }
+}
+
+/// A memset of more than 4 GiB clears its last bytes too. On RADV one vkCmdFillBuffer of that size stopped at 4 GiB,
+/// so under --chunk dynamic the 16384-token prefill slab (4240 MB in the expert arena) kept old expert bytes past it,
+/// and the combine added them into the zero-expected `mo` rows from 14304 on (NaN logits). The buffer is above
+/// maxBufferSize, as the arena is; skips when under ~4.6 GB is free or the allocation is refused.
+#[test]
+fn memset_clears_past_4_gib() {
+    let _g = common::gpu_lock();
+    for (bk, g) in common::backends() {
+        let bytes = (4usize << 30) + (2 << 20);
+        if g.mem_info().is_ok_and(|(free, _)| free < bytes + (512 << 20)) { eprintln!("SKIP {bk}: too little free memory"); continue; }
+        let a = match g.zeros::<u8>(bytes) { Ok(a) => a, Err(e) => { eprintln!("SKIP {bk}: {e:#}"); continue } };
+        // A slice from byte 256, as the slab sits inside the arena: its end lies past 4 GiB from its start.
+        g.put(&[0x7fu8; 1 << 20], &a, bytes - (1 << 20)).unwrap();
+        g.memset(&rusting_strata::backend::Buf::new(a.addr() + 256, bytes - 256, a.clone())).unwrap();
+        let tail = g.get::<u8>(&a, bytes - (1 << 20), 1 << 20).unwrap();
+        assert!(tail.iter().all(|&b| b == 0), "{bk}: {} of the last 1 MiB not cleared", tail.iter().filter(|&&b| b != 0).count());
+    }
+}
+
 /// The device timer that balances `--prefill-cpu`'s CPU share reads back. Built for CUDA 13, cudarc reads it with
 /// cuEventElapsedTime_v2 (driver 570 and newer), which panicked on driver 550.
 #[test]
@@ -135,7 +169,11 @@ fn preflight_of_the_reference_model() {
 fn spirv_is_fresh() {
     if std::process::Command::new("glslc").arg("--version").output().is_err() { return eprintln!("SKIP: no glslc"); }
     let tmp = std::env::temp_dir().join(format!("strata-spv-{}", std::process::id()));
-    let st = std::process::Command::new("tools/gen_spirv.sh").arg(&tmp).status().unwrap();
+    // Windows cannot launch a shell script directly. Use sh from Git for Windows or MSYS2.
+    let st = match std::process::Command::new("sh").arg("tools/gen_spirv.sh").arg(&tmp).status() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return eprintln!("SKIP: no sh for tools/gen_spirv.sh"),
+        result => result.expect("run sh tools/gen_spirv.sh"),
+    };
     assert!(st.success());
     let names = |d: &std::path::Path| { let mut v: Vec<_> = std::fs::read_dir(d).unwrap().map(|e| e.unwrap().file_name()).collect(); v.sort(); v };
     let committed = std::path::Path::new("src/vulkan/spv");
@@ -276,5 +314,62 @@ fn pin_host_rw_dtoh_async_and_beside_active_roundtrip() {
             g.beside_join().unwrap();
             assert!(!g.beside_active(), "{bk} beside_active cleared after outer beside");
         }
+    }
+}
+
+#[test]
+fn dflash_capture_interleaves_layers_across_tiles() {
+    for (bk, g) in common::backends() {
+        let (n, nt, tile, layers) = (259, 11, 3, 5);
+        for hc in [0usize, 4] {
+            let count = nt * n * hc.max(1);
+            let input: Vec<f32> = (0..count).map(|i| (i % 79) as f32 - 40.).collect();
+            let x = g.zeros::<f32>(count).unwrap();
+            g.put(&input, &x, 0).unwrap();
+            let gate = g.zeros::<f32>(tile * n * hc.max(1)).unwrap();
+            g.put(&vec![12f32; tile * n * hc.max(1)], &gate, 0).unwrap();
+            let scratch = g.zeros::<f32>(tile * n).unwrap();
+            let dst = g.zeros::<f32>(nt * layers * n).unwrap();
+            g.dflash_capture(&x, &dst, &gate, &scratch, n, hc, nt, 3, layers).unwrap();
+            let got = g.get::<f32>(&dst, 0, nt * layers * n).unwrap();
+            let mut want = vec![0f32; got.len()];
+            for t in 0..nt {
+                for i in 0..n {
+                    want[(t * layers + 3) * n + i] = if hc == 0 { input[t * n + i] } else {
+                        (0..hc).map(|c| input[(t * hc + c) * n + i] / (1. + (-12f32).exp()) / hc as f32).sum()
+                    };
+                }
+            }
+            for (j, (&a, b)) in got.iter().zip(want).enumerate() {
+                assert!((a - b).abs() < 1e-5, "{bk} hc={hc} at {j}: {a} vs {b}");
+            }
+        }
+    }
+}
+
+// #468: two GPU handles see the same arena. Dropping its first user must leave the other
+// mapping valid, and dropping the last must allow the driver to register the range again.
+#[test]
+fn cuda_arena_registration_is_shared() {
+    let data = vec![37u8; 1 << 20];
+    let p = data.as_ptr() as usize;
+    for (bk, first) in common::backends() {
+        if bk != "cuda" { continue; }
+        let second = first.share().unwrap();
+        let next = first.share().unwrap();
+        let register = |g: &dyn rusting_strata::backend::Backend| g.host_register(p, data.len()).unwrap().unwrap();
+        assert_ne!(register(&*first), 0);
+        let dev = register(&*second);
+        assert_eq!(register(&*second), dev);
+        drop(first);
+        assert!(second.host_is_pinned(&data));
+        let out = second.alloc(data.len()).unwrap();
+        second.dtod(&rusting_strata::backend::Buf::new(dev, data.len(), ()), 0, &out, 0, data.len()).unwrap();
+        assert_eq!(second.get::<u8>(&out, 0, data.len()).unwrap(), data);
+        drop(out);
+        drop(second);
+        assert!(next.pin_host_rw(&data).unwrap(), "the last arena user must unregister it");
+        next.unpin_host(&data);
+        assert_ne!(register(&*next), 0);
     }
 }

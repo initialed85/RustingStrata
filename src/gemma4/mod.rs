@@ -11,7 +11,8 @@ pub struct Gemma4Config {
     pub n_embd: usize,
     pub n_head: usize,
     pub n_vocab: usize,
-    pub n_ff: usize,
+    /// per layer (the E models double it in their later layers)
+    pub n_ff: Vec<usize>,
     pub n_expert: usize,
     pub n_used: usize,
     pub n_ff_exp: usize,
@@ -26,6 +27,10 @@ pub struct Gemma4Config {
     pub hd_full: usize,
     pub base_swa: f32,
     pub base_full: f32,
+    /// layers from this one on reuse the K/V of an earlier layer (`kv_src`); `n_layer` when none do
+    pub kv_from: usize,
+    /// width of each layer's slice of the per-layer embeddings (E2B/E4B), 0 when the model has none
+    pub n_embd_pl: usize,
 }
 
 impl Gemma4Config {
@@ -35,22 +40,30 @@ impl Gemma4Config {
         let k = |s: &str| format!("gemma4.{s}");
         let u = |s: &str| -> anyhow::Result<usize> { Ok(g.get(&k(s))?.as_u64().with_context(|| k(s))? as usize) };
         let f = |s: &str| -> anyhow::Result<f32> { g.get(&k(s))?.as_f32().with_context(|| k(s)) };
-        let arr = |s: &str| -> anyhow::Result<Vec<usize>> {
-            g.get(&k(s))?.as_arr().with_context(|| k(s))?.iter().map(|v| v.as_u64().map(|x| x as usize).with_context(|| k(s))).collect()
-        };
         let n_layer = u("block_count")?;
+        // a per-layer array, or one value for every layer (the E models store head_count_kv and the 26B
+        // feed_forward_length that way)
+        let arr = |s: &str| -> anyhow::Result<Vec<usize>> {
+            let v = g.get(&k(s))?;
+            match v.as_arr() {
+                Some(a) => a.iter().map(|v| v.as_u64().map(|x| x as usize).with_context(|| k(s))).collect(),
+                None => Ok(vec![v.as_u64().with_context(|| k(s))? as usize; n_layer]),
+            }
+        };
         let swa: Vec<bool> = arr("attention.sliding_window_pattern")?.into_iter().map(|b| b != 0).collect();
         let n_kv = arr("attention.head_count_kv")?;
-        ensure!(swa.len() == n_layer && n_kv.len() == n_layer, "per-layer arrays do not match block_count");
-        ensure!(u("attention.shared_kv_layers").unwrap_or(0) == 0, "shared-KV layers (E2B/E4B) are not supported");
-        ensure!(u("embedding_length_per_layer_input").unwrap_or(0) == 0, "per-layer embeddings (E2B/E4B) are not supported");
+        let n_ff = arr("feed_forward_length")?;
+        ensure!(swa.len() == n_layer && n_kv.len() == n_layer && n_ff.len() == n_layer, "per-layer arrays do not match block_count");
+        let shared = u("attention.shared_kv_layers").unwrap_or(0);
+        ensure!(shared == 0 || shared + 2 <= n_layer, "{shared} shared-KV layers of {n_layer}");
+        let kv_from = n_layer - shared;
         let emb = g.tensors.get("token_embd.weight").context("missing token_embd.weight")?;
         Ok(Gemma4Config {
             n_layer,
             n_embd: u("embedding_length")?,
             n_head: u("attention.head_count")?,
             n_vocab: emb.dims[1] as usize,
-            n_ff: u("feed_forward_length")?,
+            n_ff,
             n_expert: u("expert_count").unwrap_or(0),
             n_used: u("expert_used_count").unwrap_or(0),
             n_ff_exp: u("expert_feed_forward_length").unwrap_or(0),
@@ -64,9 +77,16 @@ impl Gemma4Config {
             hd_full: u("attention.key_length")?,
             base_swa: f("rope.freq_base_swa")?,
             base_full: f("rope.freq_base")?,
+            kv_from,
+            n_embd_pl: u("embedding_length_per_layer_input").unwrap_or(0),
         })
     }
     pub fn hd(&self, il: usize) -> usize { if self.swa[il] { self.hd_swa } else { self.hd_full } }
+    /// The layer whose K/V cache layer `il` attends to: its own, or for a shared-KV layer the last layer of the
+    /// same kind (sliding or full) before them, as llama.cpp maps them.
+    pub fn kv_src(&self, il: usize) -> usize {
+        if il < self.kv_from { il } else { self.kv_from - if self.swa[il] { 2 } else { 1 } }
+    }
 }
 
 /// Gemma 4 chat template for plain text messages: `<bos>` is added by the caller. Roles: system, user,
@@ -138,6 +158,15 @@ pub fn generate_image(
     decode(&tok, &mut m, logits, n)
 }
 
+/// What one `<image>` mark of a prompt stands for: an image, or a video as llama.cpp lays out one for Gemma 4, the
+/// text `lead` and then each frame as an image with `marks[i]` after frame `i`.
+pub struct Attachment { pub lead: String, pub marks: Vec<String> }
+
+impl Attachment {
+    fn image() -> Attachment { Attachment { lead: String::new(), marks: vec![String::new()] } }
+    pub fn video(marks: Vec<String>) -> Attachment { Attachment { lead: "Video:".into(), marks } }
+}
+
 /// Build the BOS + prompt token sequence, expanding each `<image>` into BOI + one soft token per projector
 /// row + EOI. When the prompt has no marker, all images are placed first.
 fn prompt_seq<'a>(
@@ -145,23 +174,44 @@ fn prompt_seq<'a>(
     prompt: &str,
     images: Option<(&[(usize, usize)], &'a [Vec<Vec<f32>>])>,
 ) -> anyhow::Result<Vec<(u32, Option<&'a [f32]>)>> {
+    let atts: Vec<Attachment> = (0..images.map_or(0, |i| i.0.len())).map(|_| Attachment::image()).collect();
+    prompt_seq_with(tok, prompt, &atts, images)
+}
+
+/// `prompt_seq` for `atts`, one per mark; `images` holds the grids and embeddings of all their frames in order.
+pub fn prompt_seq_with<'a>(
+    tok: &crate::tokenizer::Tokenizer,
+    prompt: &str,
+    atts: &[Attachment],
+    images: Option<(&[(usize, usize)], &'a [Vec<Vec<f32>>])>,
+) -> anyhow::Result<Vec<(u32, Option<&'a [f32]>)>> {
     let (grids, embeddings) = images.unwrap_or((&[], &[]));
     anyhow::ensure!(embeddings.len() == grids.len(), "image count mismatch");
+    anyhow::ensure!(atts.iter().map(|a| a.marks.len()).sum::<usize>() == grids.len(), "attachments and images do not match");
     let begin = tok.token_id("<|image>").context("tokenizer has no <|image>")?;
     let soft = tok.token_id("<|image|>").context("tokenizer has no <|image|>")?;
     let end = tok.token_id("<image|>").context("tokenizer has no <image|>")?;
+    // The text around each attachment is tokenized apart from it, as mtmd does with its chunks.
+    let put = |ids: &mut Vec<u32>, a: &Attachment| -> anyhow::Result<()> {
+        if !a.lead.is_empty() { ids.extend(tok.encode(&a.lead)?); }
+        for m in &a.marks {
+            ids.extend([begin, soft, end]);
+            if !m.is_empty() { ids.extend(tok.encode(m)?); }
+        }
+        Ok(())
+    };
 
     let parts: Vec<&str> = prompt.split(crate::chat::image_mark(prompt)).collect();
-    let n_mark = if grids.is_empty() { 0 } else { parts.len() - 1 };
-    anyhow::ensure!(n_mark == 0 || n_mark == grids.len(),
-        "prompt has {n_mark} <image> placeholder(s) for {} image(s)", grids.len());
+    let n_mark = if atts.is_empty() { 0 } else { parts.len() - 1 };
+    anyhow::ensure!(n_mark == 0 || n_mark == atts.len(),
+        "prompt has {n_mark} <image> placeholder(s) for {} image(s)", atts.len());
     let mut ids = vec![2u32];
     if n_mark == 0 {
-        for _ in grids { ids.extend([begin, soft, end]); }
+        for a in atts { put(&mut ids, a)?; }
         ids.extend(tok.encode(prompt)?);
     } else {
         for (i, part) in parts.iter().enumerate() {
-            if i > 0 { ids.extend([begin, soft, end]); }
+            if i > 0 { put(&mut ids, &atts[i - 1])?; }
             ids.extend(tok.encode(part)?);
         }
     }
@@ -199,6 +249,31 @@ fn feed(m: &mut forward::Gemma4Model, seq: &[(u32, Option<&[f32]>)]) -> anyhow::
         crate::say!("PROF prefill {} tokens in {:.2} s ({:.1} tok/s)", seq.len(), t.elapsed().as_secs_f64(), seq.len() as f64 / t.elapsed().as_secs_f64());
     }
     Ok(logits)
+}
+
+const VISUAL_CACHE_BYTES: usize = 64 * 1024 * 1024;
+type VisualRows = Vec<(usize, Vec<f32>)>;
+
+fn visual_rows<'a>(seq: &'a [(u32, Option<&'a [f32]>)]) -> impl Iterator<Item = (usize, &'a [f32])> {
+    seq.iter().enumerate().filter_map(|(i, (_, row))| row.map(|r| (i, r)))
+}
+
+fn visual_snapshot(seq: &[(u32, Option<&[f32]>)]) -> Option<VisualRows> {
+    let bytes = visual_rows(seq).fold(0usize, |acc, (_, row)| acc.saturating_add(std::mem::size_of_val(row)));
+    if bytes > VISUAL_CACHE_BYTES { return None; }
+    Some(visual_rows(seq).map(|(i, row)| (i, row.to_vec())).collect())
+}
+
+fn reusable_prefix(cached: &[u32], visual: Option<&VisualRows>, ids: &[u32], seq: &[(u32, Option<&[f32]>)]) -> bool {
+    if cached.len() >= ids.len() || !ids.starts_with(cached) { return false; }
+    let Some(old) = visual else { return false };
+    // Different images can have identical soft token IDs.
+    let mut rows = visual_rows(&seq[..cached.len()]);
+    for (pos, saved) in old {
+        let Some((i, row)) = rows.next() else { return false };
+        if *pos != i || !saved.iter().map(|v| v.to_bits()).eq(row.iter().map(|v| v.to_bits())) { return false; }
+    }
+    rows.next().is_none()
 }
 
 /// `rustingstrata chat` for gemma4: greedy, KV kept across turns while the history extends it.
@@ -268,34 +343,51 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a crate::tokenizer::Tokenizer, name: &'a st
     let projector = mmproj.map(crate::vision::VisionProjector::open).transpose()?;
     let stop = stop_ids(tok);
     let ctx = crate::ctx_limit(m.cfg.n_ctx_train);
+    // A video is every frame at `STRATA_VIDEO_FPS` (llama.cpp's `--video-fps`, 4 by default), at most
+    // `STRATA_VIDEO_MAX_TOKENS` of the context (half of it by default): a longer video gets a lower rate.
+    let video_fps = std::env::var("STRATA_VIDEO_FPS").ok().and_then(|v| v.parse().ok()).unwrap_or(crate::vision::video::DEFAULT_FPS);
+    let video_tokens = std::env::var("STRATA_VIDEO_MAX_TOKENS").ok().and_then(|v| v.parse().ok()).unwrap_or(ctx / 2);
+    let mut visual = Some(vec![]);
     Ok(Box::new(move |c: &mut std::net::TcpStream, q: &crate::serve::ChatRequest| {
         let mut lim = crate::grammar::Constraint::new(q, tok)?;
         if let Some(l) = &mut lim { l.eos.extend(&stop); }
         anyhow::ensure!(q.tools.is_empty() && !q.messages.iter().any(|m| m.role == "tool"), "tools are not supported for gemma4");
         let mut grids = vec![];
         let mut embs = vec![];
+        let mut atts = vec![];
         for msg in &q.messages {
             for src in &msg.images {
                 let p = projector.as_ref().context("this server has no --mmproj")?;
+                if let Some(url) = crate::chat::video_source(src) {
+                    let bytes = crate::vision::load_remote_bytes(url, crate::vision::video::max_video_bytes()).context("video")?;
+                    let t = std::time::Instant::now();
+                    let set = crate::vision::video::encode_frames(p, &crate::vision::VideoSource::Bytes(bytes.into()), video_fps, video_tokens)?;
+                    crate::say!("video: {} frames at {:.2} fps encoded in {:.1} s", set.frames.len(), set.fps, t.elapsed().as_secs_f64());
+                    atts.push(Attachment::video(set.marks));
+                    for (grid, feats) in set.frames { grids.push(grid); embs.push(feats); }
+                    continue;
+                }
                 let img = crate::vision::load_image(src)?;
                 let (feats, nx, ny) = crate::vision::encode_image(p, &img)?;
                 grids.push((nx, ny));
                 embs.push(feats);
+                atts.push(Attachment::image());
             }
         }
         let view: Vec<(&str, &str)> = q.messages.iter().map(|m| (m.role.as_str(), m.content.as_str())).collect();
         let images = if grids.is_empty() { None } else { Some((&grids[..], &embs[..])) };
-        let seq = prompt_seq(&tok, &chat_prompt(&view, q.think.unwrap_or(false)), images)?;
+        let seq = prompt_seq_with(&tok, &chat_prompt(&view, q.think.unwrap_or(false)), &atts, images)?;
         let ids: Vec<u32> = seq.iter().map(|(id, _)| *id).collect();
         anyhow::ensure!(ids.len() < ctx, "{}", crate::serve::too_long(ids.len(), ctx - 1));
         let t = std::time::Instant::now();
-        let keep = if m.toks.len() < ids.len() && ids.starts_with(&m.toks) { m.toks.len() } else { m.reset(); 0 };
+        let keep = if reusable_prefix(&m.toks, visual.as_ref(), &ids, &seq) { m.toks.len() } else { m.reset(); 0 };
         // A failed feed leaves part of the prompt in the cache, so the next request starts over.
         if q.stream && !q.head_sent { let _ = write!(c, "{}", crate::serve::sse_head(c)); }
-        let logits = match crate::serve::alive(c, q.stream, || feed(&mut m, &seq[keep..])) {
+        let logits = match crate::serve::alive_prompt(c, q, name, ids.len(), || { crate::term::reused(keep); feed(&mut m, &seq[keep..]) }) {
             Ok(l) => l,
             Err(e) => {
                 m.reset();
+                visual = None;
                 // The head of a stream is out, so the error is its last line (a response with a status cannot follow).
                 if !q.stream { return Err(e); }
                 crate::say!("request: {e:#}");
@@ -303,6 +395,7 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a crate::tokenizer::Tokenizer, name: &'a st
                 return Ok(crate::serve::Done { prompt: ids.len(), cached: keep, completion: 0, prefill_s: t.elapsed().as_secs_f64(), finish: "error", drafts: None });
             }
         };
+        visual = visual_snapshot(&seq);
         let prefill_s = t.elapsed().as_secs_f64();
         let n = q.max_tokens.unwrap_or(usize::MAX).min(ctx - ids.len());
         let stream = q.stream;
@@ -403,7 +496,54 @@ fn decode(tok: &crate::tokenizer::Tokenizer, m: &mut forward::Gemma4Model, mut l
 
 #[cfg(test)]
 mod chat_tests {
-    use super::chat_prompt;
+    use super::{VISUAL_CACHE_BYTES, chat_prompt, reusable_prefix, visual_snapshot};
+
+    #[test]
+    fn prefix_reuse_checks_image_rows() {
+        let red = [1.0, 0.0];
+        let blue = [0.0, 1.0];
+        let cached = [2, 3, 3, 4];
+        let ids = [2, 3, 3, 4, 5];
+        let seq = [(2, None), (3, Some(&red[..])), (3, Some(&red[..])), (4, None), (5, None)];
+        let visual = visual_snapshot(&seq[..cached.len()]);
+        assert!(reusable_prefix(&cached, visual.as_ref(), &ids, &seq));
+
+        let mut changed = seq;
+        changed[2].1 = Some(&blue);
+        assert!(!reusable_prefix(&cached, visual.as_ref(), &ids, &changed));
+
+        let mut missing = seq;
+        missing[2].1 = None;
+        assert!(!reusable_prefix(&cached, visual.as_ref(), &ids, &missing));
+
+        let mut extra = seq;
+        extra[3].1 = Some(&blue);
+        assert!(!reusable_prefix(&cached, visual.as_ref(), &ids, &extra));
+
+        let shifted = [(2, None), (3, None), (3, Some(&red[..])), (4, Some(&red[..])), (5, None)];
+        assert!(!reusable_prefix(&cached, visual.as_ref(), &ids, &shifted));
+
+        assert!(!reusable_prefix(&cached, None, &ids, &seq));
+
+        let mut appended = seq;
+        appended[4] = (3, Some(&blue));
+        assert!(reusable_prefix(&cached, visual.as_ref(), &[2, 3, 3, 4, 3], &appended));
+    }
+
+    #[test]
+    fn visual_snapshot_drops_when_over_budget() {
+        let row = vec![0.0f32; 1024];
+        let count = VISUAL_CACHE_BYTES / std::mem::size_of_val(row.as_slice()) + 1;
+        let seq: Vec<(u32, Option<&[f32]>)> = (0..count).map(|_| (3, Some(row.as_slice()))).collect();
+        assert!(visual_snapshot(&seq).is_none());
+    }
+
+    #[test]
+    fn text_prefix_reuse() {
+        let seq = [(2, None), (3, None), (4, None)];
+        let visual = visual_snapshot(&seq[..2]);
+        assert!(reusable_prefix(&[2, 3], visual.as_ref(), &[2, 3, 4], &seq));
+    }
 
     #[test]
     fn prompt_matches_template() {

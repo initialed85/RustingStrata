@@ -153,6 +153,30 @@ pub fn rope_mrope_segments(g: &dyn Backend, x: u64, stride: usize, per: usize, s
 
 /// The weight type `Backend::upload` stores a tensor of type `ty` as: F16 as F32 (no F16 kernels; F32 holds every F16
 /// value exactly). Expert tensors are copied raw by `GpuModel::load_part`, not through `upload`.
+/// `n` F16 values of `data` as f32, converted on every core (the chunks are independent, so the result is the same as
+/// one `dequant_row` over all of `data`).
+pub(crate) fn f16_to_f32(data: &[u8], n: usize) -> Vec<f32> {
+    use rayon::prelude::*;
+    const CH: usize = 1 << 16;
+    let mut f = vec![0f32; n];
+    f.par_chunks_mut(CH).enumerate().for_each(|(i, o)| crate::quant::dequant_row(GgmlType::F16, &data[2 * i * CH..2 * (i * CH + o.len())], o));
+    f
+}
+#[cfg(test)]
+mod f16_upload_tests {
+    use super::*;
+    #[test]
+    fn parallel_f16_conversion_matches_one_pass() {
+        // Sizes around the chunk boundary, and a tail that is not a whole chunk.
+        for n in [1usize, 7, 65535, 65536, 65537, 3 * 65536 + 17] {
+            let data: Vec<u8> = (0..2 * n).map(|i| (i * 31 % 251) as u8 & if i % 2 == 1 { 0x3f } else { 0xff }).collect();
+            let mut want = vec![0f32; n];
+            crate::quant::dequant_row(GgmlType::F16, &data, &mut want);
+            let got = f16_to_f32(&data, n);
+            assert!(want.iter().zip(&got).all(|(a, b)| a.to_bits() == b.to_bits()), "n = {n}");
+        }
+    }
+}
 pub fn upload_type(ty: GgmlType) -> GgmlType { if ty == GgmlType::F16 { GgmlType::F32 } else { ty } }
 
 pub trait PrefillRead {
@@ -192,6 +216,19 @@ pub fn check_margin(bytes: usize, free: usize, margin: usize) -> anyhow::Result<
     Ok(())
 }
 
+/// Proof of a submitted host-read dependency. Only the issuing backend can mint it.
+#[derive(Clone, Debug)]
+pub struct HostSignal {
+    pub(crate) timeline: std::sync::Arc<()>,
+    pub(crate) value: std::num::NonZeroU64,
+}
+
+impl HostSignal {
+    pub fn value(&self) -> u64 { self.value.get() }
+}
+
+pub type SignalWaiter = std::sync::Arc<dyn Fn(HostSignal) -> anyhow::Result<()> + Send + Sync>;
+
 pub trait Backend: Send {
     /// "cuda", "vulkan" or "hip".
     fn name(&self) -> &'static str;
@@ -214,6 +251,10 @@ pub trait Backend: Send {
     /// Zeroed buffer of `bytes` in host RAM the device reads over PCIe (CUDA: mapped pinned memory). Backends
     /// without it fall back to device memory.
     fn alloc_host(&self, bytes: usize) -> anyhow::Result<Buf> { self.alloc(bytes) }
+    /// `alloc_host` for a cache only the GPU reads (a sparse layer's K/V): the CPU attention never touches it, so
+    /// the memory need not be coherent with the CPU. HIP allocates it non-coherent here, which is measurably cheaper
+    /// to read from the GPU; the default is `alloc_host`.
+    fn alloc_host_gpu_reads(&self, bytes: usize) -> anyhow::Result<Buf> { self.alloc_host(bytes) }
     /// Decode attention of `nt` tokens over a host-RAM cache (`alloc_host`) computed on the CPU, written to `out`
     /// with the output gate `qg` applied. Ok(false): not supported here, use `attn_decode_q`.
     fn attn_host(&self, _q: u64, _kc: u64, _vc: u64, _qg: u64, _out: u64, _step: u64, _nh: usize, _nkv: usize, _hd: usize, _scale: f32, _nt: usize) -> anyhow::Result<bool> { Ok(false) }
@@ -292,6 +333,22 @@ pub trait Backend: Send {
     /// Submit the ops queued so far without waiting. Long prefills call it per layer: amdgpu resets the GPU when one
     /// submission runs over its timeout (10 s).
     fn kick(&self) -> anyhow::Result<()> { Ok(()) }
+    /// Submit pending compute writes for host readback. Unsupported backends kick and return None.
+    /// On Vulkan this requires pending work outside graph, batch and side recording.
+    ///
+    /// A router such as NemoChonk can overlap independent work with readback:
+    /// ```ignore
+    /// let wait = gpu.signal_waiter().context("no host readback")?;
+    /// dispatch_router(gpu, mapped.addr())?;
+    /// let ready = gpu.kick_signal()?.context("no completion")?;
+    /// queue_independent_work(gpu)?;
+    /// wait(ready)?;
+    /// read_router_results(&mapped)?;
+    /// ```
+    fn kick_signal(&self) -> anyhow::Result<Option<HostSignal>> { self.kick()?; Ok(None) }
+    /// Wait on this backend's host-read signal from any thread. Keep the coherent mapping alive
+    /// and free of later writes through the read. A failed wait never authorizes a read.
+    fn signal_waiter(&self) -> Option<SignalWaiter> { None }
     /// Whether `beside` really overlaps its copies with its other ops (else it queues them in order).
     fn beside_overlaps(&self) -> bool { false }
     /// Whether a block that splits the queues is running (`beside`, `batch`, a backend's own copy block): work outside
@@ -325,10 +382,11 @@ pub trait Backend: Send {
     fn upload(&self, t: &Tensor) -> anyhow::Result<GpuTensor> {
         let gt = match upload_type(t.ty) {
             GgmlType::F32 if t.ty == GgmlType::F16 => {
-                let mut f = vec![0f32; t.rows * t.cols];
-                crate::quant::dequant_row(GgmlType::F16, t.data, &mut f);
+                let f = f16_to_f32(t.data, t.rows * t.cols);
                 let b = self.alloc(4 * f.len())?;
-                self.htod(&f.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>(), &b, 0)?;
+                // SAFETY: f32 has no padding or invalid byte patterns; hosts are little-endian (x86, aarch64).
+                debug_assert!(cfg!(target_endian = "little"));
+                self.htod(unsafe { std::slice::from_raw_parts(f.as_ptr().cast::<u8>(), 4 * f.len()) }, &b, 0)?;
                 GpuTensor::new(GgmlType::F32, t.rows, t.cols, b)
             }
             ty => {
@@ -372,12 +430,10 @@ pub trait Backend: Send {
     /// `gemvn` that reads x pre-quantized by `quant_xq` at `xq` (0 = quantize x itself; float weights read x).
     fn gemvq(&self, w: &GpuTensor, x: u64, x_stride: usize, xq: u64, y: u64, y_stride: usize, nt: usize) -> anyhow::Result<()>;
     /// `gemvq` of `a` into `ya` and of `b` into `yb` on the same x (columns alike; output rows `a.rows` / `b.rows` apart).
-    /// `gemvq2` of one token and then `hc_silu(ya, sc, a.rows)`, in one launch where the backend can (false: nothing
-    /// was run, the caller runs the two).
-    fn gemvq2_silu(&self, _a: &GpuTensor, _b: &GpuTensor, _x: u64, _ya: u64, _yb: u64, _sc: f32) -> anyhow::Result<bool> { Ok(false) }
-    /// `gemvq2_silu` for nt rows of x (`x_stride` floats apart; outputs a.rows and b.rows apart) where the backend can
-    /// (true); false: nothing ran.
-    fn gemvq2_silu_n(&self, _a: &GpuTensor, _b: &GpuTensor, _x: u64, _x_stride: usize, _ya: u64, _yb: u64, _nt: usize, _sc: f32) -> anyhow::Result<bool> { Ok(false) }
+    /// `gemvq2` of `nt` tokens (x rows `a.cols` apart, pre-quantized at `xq` when not 0) and then
+    /// `hc_silu(ya, sc, nt * a.rows)`, in one launch where the backend can (false: nothing was run, the caller runs
+    /// the two).
+    fn gemvq2_silu(&self, _a: &GpuTensor, _b: &GpuTensor, _x: u64, _xq: u64, _ya: u64, _yb: u64, _sc: f32, _nt: usize) -> anyhow::Result<bool> { Ok(false) }
     fn gemvq2(&self, a: &GpuTensor, b: &GpuTensor, x: u64, x_stride: usize, xq: u64, ya: u64, yb: u64, nt: usize) -> anyhow::Result<()> {
         self.gemvq(a, x, x_stride, xq, ya, a.rows, nt)?;
         self.gemvq(b, x, x_stride, xq, yb, b.rows, nt)
@@ -415,12 +471,17 @@ pub trait Backend: Send {
     /// `rms_norm` that also writes its output quantized as `quant_xq` does to `xq` (when not 0), and first adds `res`
     /// (rows `x_stride` apart, when not 0) into x in place.
     fn rms_norm_q(&self, x: u64, x_stride: usize, w: u64, out: u64, out_stride: usize, n: usize, rows: usize, eps: f32, xq: u64, res: u64) -> anyhow::Result<()>;
-    /// Per-stream RMSNorm of nt stacks of hc rows of n (contiguous) with the hc x n gamma `w`.
-    fn rms_norm_streams(&self, x: u64, w: u64, out: u64, n: usize, hc: usize, nt: usize, eps: f32) -> anyhow::Result<()> {
+    /// `rms_norm_streams` that also leaves `out` (rows of hc * n) quantized for the int8 GEMM, so the next GEMM with
+    /// `SAME_X` on it need not. False (and nothing done, not even the norm) when the backend or the shape does not.
+    fn rms_norm_streams_q8(&self, _x: u64, _w: u64, _out: u64, _n: usize, _hc: usize, _nt: usize, _eps: f32) -> anyhow::Result<bool> { Ok(false) }
+    /// Per-stream RMSNorm of nt stacks of hc rows of n (contiguous) with the hc x n gamma `w`. `xq` not 0: the output
+    /// also goes there as `quant_xq` writes nt rows of hc * n.
+    fn rms_norm_streams(&self, x: u64, w: u64, out: u64, n: usize, hc: usize, nt: usize, eps: f32, xq: u64) -> anyhow::Result<()> {
         for s in 0..hc {
             let o = 4 * (s * n) as u64;
             self.rms_norm(x + o, hc * n, w + o, out + o, hc * n, n, nt, eps)?;
         }
+        if xq != 0 { self.quant_xq(out, hc * n, hc * n, nt, xq)?; }
         Ok(())
     }
     /// out[r] = argmax of row r of x (`rows` rows of n floats), first index on ties.
@@ -467,11 +528,75 @@ pub trait Backend: Send {
     /// g = silu(g) * u.
     fn swiglu(&self, g: u64, u: u64, n: usize) -> anyhow::Result<()>;
     /// g = silu(min(g, lim)) * clamp(u, -lim, lim).
+    /// NemoChonk recurrent layer, one token, after the conv: `mixed` (q, then r updates of k, then r of v), the raw
+    /// `al` (h), `be` (r * h) and `gt` (h * dv) projections; updates the state `s` (h * dv rows of dk) and writes the
+    /// gated, normed read `o` (h * dv). `dmin`: clamp of the log decay.
+    #[allow(clippy::too_many_arguments)]
+    fn nemo_gdp(&self, _mixed: u64, _al: u64, _be: u64, _gt: u64, _dtb: u64, _a: u64, _norm: u64, _s: u64, _o: u64,
+                _h: usize, _dk: usize, _dv: usize, _r: usize, _scale: f32, _eps: f32, _dmin: Option<f32>) -> anyhow::Result<()> {
+        anyhow::bail!("{}: nemo_gdp not implemented", self.name())
+    }
+    /// NemoChonk recurrent layer, a chunk of `nt` tokens: the causal conv (4 taps) and SiLU of `qkv` [nt][ch] over the conv state
+    /// `st` [3][ch] into `y`, with the first `nn` groups of 128 channels l2-normalized. `st` is not touched.
+    fn nemo_conv_chunk(&self, _qkv: u64, _st: u64, _w: u64, _y: u64, _ch: usize, _nt: usize, _nn: usize) -> anyhow::Result<()> {
+        anyhow::bail!("{}: nemo_conv_chunk not implemented", self.name())
+    }
+    /// After `nemo_conv_chunk`: the conv state `st` becomes the last three rows of [state, qkv].
+    fn nemo_conv_state(&self, _qkv: u64, _st: u64, _ch: usize, _nt: usize) -> anyhow::Result<()> {
+        anyhow::bail!("{}: nemo_conv_state not implemented", self.name())
+    }
+    /// `nemo_gdp` for `nt` tokens in one launch: `mixed` [nt][ch] (conv output, q and k normalized), `al` [nt][h], `be` [nt][r * h],
+    /// `gt` [nt][h * dv]; the state `s` goes through all the tokens; `o` is [nt][h * dv].
+    #[allow(clippy::too_many_arguments)]
+    fn nemo_gdp_scan(&self, _mixed: u64, _al: u64, _be: u64, _gt: u64, _dtb: u64, _a: u64, _norm: u64, _s: u64, _o: u64,
+                     _h: usize, _dk: usize, _dv: usize, _r: usize, _nt: usize, _ch: usize, _scale: f32, _eps: f32, _dmin: Option<f32>) -> anyhow::Result<()> {
+        anyhow::bail!("{}: nemo_gdp_scan not implemented", self.name())
+    }
+    /// NemoChonk block input of one token: `o = rms_norm(w[0] x[0] + w[1] x[1] + w[2] x[2]) * norm` over the three streams `x`
+    /// (`n` floats each).
+    fn nemo_read(&self, _x: u64, _w: u64, _norm: u64, _o: u64, _n: usize, _eps: f32) -> anyhow::Result<()> { anyhow::bail!("{}: nemo_read not implemented", self.name()) }
+    /// NemoChonk block output of one token: the three streams `x` become `mix x + wr u` (`mix` 3x3 row-major).
+    fn nemo_write(&self, _x: u64, _mix: u64, _wr: u64, _u: u64, _n: usize) -> anyhow::Result<()> { anyhow::bail!("{}: nemo_write not implemented", self.name()) }
+    /// NemoChonk attention layer, one token: row `pos` of the K, V (f16-rounded) and indexer-key (layer-normed with `nw`, `nb`) caches.
+    #[allow(clippy::too_many_arguments)]
+    fn nemo_kv(&self, _k: u64, _v: u64, _ik: u64, _nw: u64, _nb: u64, _kc: u64, _vc: u64, _ic: u64, _pos: usize, _hd: usize, _id: usize, _eps: f32) -> anyhow::Result<()> {
+        anyhow::bail!("{}: nemo_kv not implemented", self.name())
+    }
+    /// Nano's four 128-wide index heads. Write the best min(2048, nk-nt+t+1)
+    /// causal key positions in ascending order to ids[t][2048]. Scratch is nt*nk words.
+    #[allow(clippy::too_many_arguments)]
+    fn nemo_select(&self, _q: u64, _w: u64, _k: u64, _scratch: u64, _ids: u64, _nt: usize, _nk: usize, _scale: f32) -> anyhow::Result<()> {
+        anyhow::bail!("{}: Nano key selection unavailable", self.name())
+    }
+    /// Nano attention using nemo_select's position lists. Q and output are
+    /// [nt][nh][256], K and V are [p0+nt][256], all f32.
+    #[allow(clippy::too_many_arguments)]
+    fn nemo_attend(&self, _q: u64, _k: u64, _v: u64, _ids: u64, _out: u64, _p0: usize, _nt: usize, _nh: usize, _scale: f32) -> anyhow::Result<()> {
+        anyhow::bail!("{}: Nano sparse attention unavailable", self.name())
+    }
+    /// NemoChonk attention, one token: `nh` query heads over one K/V head, softmax over the first `n` (<= 2048) cached keys.
+    #[allow(clippy::too_many_arguments)]
+    fn nemo_attn(&self, _q: u64, _kc: u64, _vc: u64, _o: u64, _n: usize, _hd: usize, _nh: usize, _scale: f32) -> anyhow::Result<()> {
+        anyhow::bail!("{}: nemo_attn not implemented", self.name())
+    }
+    /// NemoChonk attention, a chunk of `nt` queries from position `p0`, plain causal over the `p0 + nt` (<= 2048) cached keys.
+    #[allow(clippy::too_many_arguments)]
+    fn nemo_attn_chunk(&self, _q: u64, _kc: u64, _vc: u64, _o: u64, _p0: usize, _nt: usize, _nh: usize, _hd: usize, _scale: f32) -> anyhow::Result<()> {
+        anyhow::bail!("{}: nemo_attn_chunk not implemented", self.name())
+    }
+    /// x = relu(lim * tanh(x / lim))^2 (`lim` <= 0: no clamp).
+    fn relu_sqr(&self, _x: u64, _n: usize, _lim: f32) -> anyhow::Result<()> { anyhow::bail!("{}: relu_sqr not implemented", self.name()) }
     fn swiglu_clamp(&self, _g: u64, _u: u64, _n: usize, _lim: f32) -> anyhow::Result<()> { anyhow::bail!("{}: swiglu_clamp not implemented", self.name()) }
     /// DeepSeek-V4.1 query (or de-roped output) rows for `mla_attn`: x rows (hd, `xs` apart) times `scale` into y rows
     /// (`ow` wide, `ys` apart), the last `n_rot` dims rotated in adjacent pairs by `cs` (cos, sin a pair; `inverse`
     /// de-ropes); dims hd..ow are zero but `sink + row % nh`, which is 1 (`sink` 0: none).
     fn ds_rope(&self, _x: u64, _xs: usize, _y: u64, _ys: usize, _rows: usize, _nh: usize, _hd: usize, _ow: usize, _n_rot: usize, _cs: u64, _inverse: bool, _scale: f32, _sink: usize) -> anyhow::Result<()> { anyhow::bail!("{}: ds_rope not implemented", self.name()) }
+    /// Batched ds_rope reads one coefficient row per token. ds_transpose swaps
+    /// the first two axes of an [outer, inner, width] array of 32-bit words.
+    fn ds_prefill_chain(&self) -> bool { false }
+    fn ds_transpose(&self, _x: u64, _y: u64, _outer: usize, _inner: usize, _width: usize) -> anyhow::Result<()> {
+        anyhow::bail!("{}: ds_transpose not implemented", self.name())
+    }
     /// Beta*tanh(gate/beta) * sigmoid(gate) * lb*tanh(up/lb) as in `situ`, directly quantized as `quant_xq` into `xq`.
     fn situ_q(&self, _y: u64, _n: usize, _rows: usize, _scale: u64, _beta: f32, _lb: f32, _xq: u64) -> anyhow::Result<()> { anyhow::bail!("{}: situ_q not implemented", self.name()) }
     /// `x[i] = cap * tanh(x[i] / cap)` for `i < n`.
@@ -670,6 +795,25 @@ pub trait Backend: Send {
     }
     /// Causal conv + SiLU over `t` tokens of `ch` channels, then roll the conv state forward (snapshots as in `deltanet`).
     fn conv_seq(&self, qkv: u64, state: u64, w: u64, y: u64, ch: usize, kw: usize, t: usize, snap: u64, nsnap: usize) -> anyhow::Result<()>;
+    /// Store one DFlash target layer at [token, layer, channel]. For hyper-connections,
+    /// collapse streams with the same constant gate as decode. Scratch holds one tile.
+    fn dflash_capture(&self, x: &Buf, out: &Buf, gate: &Buf, scratch: &Buf, n: usize, hc: usize, nt: usize, layer: usize, layers: usize) -> anyhow::Result<()> {
+        let tile = if hc == 0 { nt } else { scratch.len() / (4 * n) };
+        for start in (0..nt).step_by(tile) {
+            let rows = tile.min(nt - start);
+            let (src, base) = if hc > 0 {
+                self.hc_mix(x.addr() + (4 * start * hc * n) as u64, gate.addr(), scratch.addr(), n, hc, rows)?;
+                (scratch, 0)
+            } else { (x, start) };
+            self.batch(&mut || {
+                for r in 0..rows {
+                    self.dtod(src, 4 * (base + r) * n, out, 4 * ((start + r) * layers + layer) * n, 4 * n)?;
+                }
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
     /// Grouped dynamic causal convolution for DFlash2 (`part = 0` prepare, `part = 1` finish).
     fn dflash2_conv(&self, x: u64, dyn_w: u64, base: u64, out: u64, h: usize, gs: usize, k: usize, t: usize, part: usize) -> anyhow::Result<()>;
     /// `qg` 0: no output gate.
@@ -697,9 +841,14 @@ pub trait Backend: Send {
                            _hd: usize, _scale: f32, _sel: u64, _sst: usize) -> anyhow::Result<()> {
         anyhow::bail!("{}: QSA gather prefill not implemented", self.name())
     }
-    /// `attn_prefill_gather` is available: prefill may hand the QSA rows to it at depth. False keeps the tile sweep at
-    /// every depth: Vulkan has no gather kernel, and CUDA compiles it (`KERNELS`) but has no launch for it yet.
+    /// `attn_prefill_gather` is available: prefill may hand eligible QSA rows to it at depth. False keeps the tile
+    /// sweep for unsupported KV layouts or backends without a gather implementation.
     fn has_qsa_gather(&self) -> bool { false }
+    /// First prompt position eligible for QSA gather. Backends may keep this experimental and disabled by default.
+    fn qsa_gather_min(&self) -> Option<usize> {
+        self.has_qsa_gather().then(|| std::env::var("STRATA_QSA_GATHER").ok()
+            .and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(8 * 1024)).filter(|&n| n > 0)
+    }
     /// QSA indexer keys (see `Model::qsa`): pool the blocks of 4 positions that the `t` raw keys (rows of 128) at
     /// positions step[0] .. complete into `pool` (rows of 128 per block: mean, rms norm with `w`, NEOX rope at the
     /// block's first position). `ring`: 4 rows of 128, the raw keys of the incomplete block (row = position % 4).
@@ -712,9 +861,14 @@ pub trait Backend: Send {
     /// `attn_decode_q`, or block masks into `mask` (rows of `mw` words) for `attn_prefill_m`. `top`: blocks kept.
     /// `win` > 0: a sliding K/V window (`kv_reserve`); only the blocks inside a row's last `win` positions compete. An SWA
     /// layer's window is not passed: selection ignores it, as before the K/V window existed.
-    fn qsa_select(&self, _q: u64, _pool: u64, _score: u64, _sel: u64, _mask: u64, _step: u64, _r0: usize, _rows: usize, _nbs: usize, _top: usize, _sst: usize, _mw: usize, _win: usize) -> anyhow::Result<()> {
+    /// `par` (see `qsa_par_min`): the backend may select with its multi-block kernels. The output is the same either
+    /// way; the launches are not, so a caller that records a graph keys it by `par`.
+    fn qsa_select(&self, _q: u64, _pool: u64, _score: u64, _sel: u64, _mask: u64, _step: u64, _r0: usize, _rows: usize, _nbs: usize, _top: usize, _sst: usize, _mw: usize, _win: usize, _par: bool) -> anyhow::Result<()> {
         anyhow::bail!("{}: QSA sparse attention not implemented", self.name())
     }
+    /// Positions from which a decode or verify step whose rows select may pass `par` to `qsa_select`.
+    /// `usize::MAX`: never (the backend has only the one-block kernel).
+    fn qsa_par_min(&self) -> usize { usize::MAX }
     fn moe_combine_seq(&self, x: u64, ye: u64, wts: u64, inv: u64, k: usize, sh: u64, sg: u64, n: usize, t: usize) -> anyhow::Result<()>;
     fn norm_gate(&self, o: u64, w: u64, z: u64, n: usize, heads: usize, eps: f32) -> anyhow::Result<()>;
     /// `norm_gate`, then either returns 0, or also writes o (all heads of a token as one row) quantized as `quant_xq`
@@ -734,10 +888,11 @@ pub trait Backend: Send {
     fn hc_mix(&self, _xn: u64, _g: u64, _out: u64, _n: usize, _hc: usize, _nt: usize) -> anyhow::Result<()> { anyhow::bail!("{}: hyper-connections not implemented", self.name()) }
     /// `hc_write` and then `rms_norm_streams` of the streams it wrote (into `xn`), in one launch where the backend can.
     /// `cnt`: `nt` zeroed u32 the fused kernel uses (and leaves zero) to clear `out` after every stream read it.
-    fn hc_write_norm(&self, r: u64, out: u64, inj: u64, w: u64, xn: u64, n: usize, hc: usize, nt: usize, clear: bool, eps: f32, cnt: u64) -> anyhow::Result<()> {
+    /// `xq`: as in `rms_norm_streams`.
+    fn hc_write_norm(&self, r: u64, out: u64, inj: u64, w: u64, xn: u64, n: usize, hc: usize, nt: usize, clear: bool, eps: f32, cnt: u64, xq: u64) -> anyhow::Result<()> {
         let _ = cnt;
         self.hc_write(r, out, inj, n, hc, nt, clear)?;
-        self.rms_norm_streams(r, w, xn, n, hc, nt, eps)
+        self.rms_norm_streams(r, w, xn, n, hc, nt, eps, xq)
     }
     /// A whole qwen4exp hyper-connection read of the stacks at `r` (`hc_read` in gpu_model.rs: `pre`'s pending
     /// `hc_write` of (out, clear) with the old `inj`, the stream norms into `xn`, `lo` = silu(down xn / hc), `inj` = inject
@@ -746,6 +901,12 @@ pub trait Backend: Send {
     #[allow(clippy::too_many_arguments)]
     fn hc_read_fused(&self, _r: u64, _pre: Option<(u64, bool)>, _norm: &GpuTensor, _down: &GpuTensor, _inj: &GpuTensor, _up: &GpuTensor, _xn: u64, _lo: u64,
                      _injo: u64, _hg: u64, _h: u64, _hq: u64, _cnt: u64, _n: usize, _hc: usize, _nt: usize, _eps: f32) -> anyhow::Result<bool> { Ok(false) }
+    /// Whether `rms_norm_streams` and `hc_write_norm` write `xq` inside their own launch and `gemvq2_silu` reads it:
+    /// the hyper-connection read then asks the norm for it. `n`: the stream width (n_embd).
+    fn hc_norm_xq(&self, _n: usize) -> bool { false }
+    /// `gemvn(up, lo, ..)` (x rows `up.cols` apart) into a scratch g and then `hc_mix_q(xn, g, out, n, hc, nt, xq)`, in
+    /// one launch where the backend can (false: nothing was run, the caller runs the two). The scratch is not written.
+    fn hc_up_mix_q(&self, _up: &GpuTensor, _lo: u64, _xn: u64, _out: u64, _n: usize, _hc: usize, _nt: usize, _xq: u64) -> anyhow::Result<bool> { Ok(false) }
     /// `hc_mix`, then `quant_xq` of its output into `xq` when `xq` is not 0, in one launch where the backend can.
     fn hc_mix_q(&self, xn: u64, g: u64, out: u64, n: usize, hc: usize, nt: usize, xq: u64) -> anyhow::Result<()> {
         self.hc_mix(xn, g, out, n, hc, nt)?;
@@ -836,6 +997,9 @@ pub trait Backend: Send {
 
     fn moe_mailbox_optional(&self) -> bool { false }
 
+    /// Submit each partial-cache route and accumulate CPU misses separately from the GPU combine.
+    fn moe_explicit_handoff(&self) -> bool { false }
+
     /// Whether `lora_rows` runs here (CUDA); elsewhere the model adds the expert LoRA deltas on the host.
     fn has_lora_rows(&self) -> bool { false }
     /// LoRA delta of `rows` expert rows: y[d] += mult * sum over rows r of group d (r = d * group ..) of wts[r] *
@@ -854,6 +1018,18 @@ pub trait Backend: Send {
     /// `STRATA_MOE_PREFETCH`, a performance knob only. A no-op where `moe_prefetch_supported` is false.
     fn moe_prefetch(&self, ids: u64, k: usize, table: u64, base: u64, stride: usize, bytes: usize) -> anyhow::Result<()> {
         let _ = (ids, k, table, base, stride, bytes);
+        Ok(())
+    }
+
+    /// Whether `dense_prefetch` does anything here (HIP on gfx12 only).
+    fn dense_prefetch_supported(&self) -> bool { false }
+
+    /// While the CPU worker computes this layer's missed experts, read the next layer's dense weights into L2 / the
+    /// Infinity Cache. `ranges`: `nr` pairs (address, bytes) of `u64` on the device. Returns at once when none of
+    /// the `kt` `slots` missed, and stops when the worker's done flag in `mb` shows `step[1]`. `STRATA_DENSE_PREFETCH`,
+    /// a performance knob only. A no-op where `dense_prefetch_supported` is false.
+    fn dense_prefetch(&self, mb: u64, slots: u64, kt: usize, step: u64, ranges: u64, nr: usize) -> anyhow::Result<()> {
+        let _ = (mb, slots, kt, step, ranges, nr);
         Ok(())
     }
 

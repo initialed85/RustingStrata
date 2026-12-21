@@ -16,6 +16,7 @@ pub mod gguf;
 pub mod quant;
 pub mod weights;
 pub mod ops;
+pub mod sampling;
 pub mod grammar;
 pub mod tokenizer;
 pub mod model;
@@ -41,9 +42,11 @@ pub mod glm;
 pub mod hy4;
 pub mod gigachat4;
 pub mod kolibri;
+pub mod nemochonk;
 pub mod inkling2;
 pub mod ngram;
 pub mod raon;
+pub mod muse_glimmer;
 pub mod kv_turbo;
 
 /// Fixtures shared by the unit tests (a tiny GGUF built in a temp file).

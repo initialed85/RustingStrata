@@ -2,7 +2,6 @@
 // y[t * ys + row] = W[row] . x[t] for t < nt (at most 4), with x pre-quantized by quant_xq at xq (nt rows of cols
 // int8 values, then their scales, one per 32): one subgroup per row, 8 rows per workgroup (CUDA gemv_row_qn). With
 // cols % 256 != 0 the lanes whose 8 values lie inside the partial last super-block also read it.
-// (With ROWS > 1, ROWS rows a subgroup: see below.)
 // Supports dual-matrix gemvq2 (rows..rows+rows2 read from w2 into y2) and indexed gemv_rows (I32 ids).
 // nt is specialization constant 5, as CUDA's template NT: a runtime count leaves acc indexed dynamically.
 layout(local_size_x = 256) in;
@@ -14,63 +13,72 @@ layout(local_size_x = 256) in;
 
 layout(push_constant) uniform P { U8 w; U32 xq; F32 y; uint64_t w2; uint64_t y2; I32 ids; uint ys; uint rows; uint rows2; uint cols; float sc1; float sc2; } p;
 layout(constant_id = 5) const uint NT = 1;
+// SPLIT subgroups share one row (8 / SPLIT rows per workgroup, each taking every SPLIT-th super-block): few-row matrices then
+// fill the GPU. 1 keeps the CUDA summation order; more changes the float rounding slightly (the host asks for it by size).
+layout(constant_id = 6) const uint SPLIT = 1;
+shared float gq_red[8 * NT];
 
-// ROWS rows a subgroup (specialization constant 6; 1 = the original kernel): x's quantized values and scales are loaded
-// once per super-block for all of them, and each row keeps its own sums in the original order (lane L owns values
-// 8L .. 8L + 7 of every super-block, sequential over super-blocks, then warp_sum), so y is bit-identical for any ROWS.
-layout(constant_id = 6) const uint ROWS = 1;
-
-void sb_rows(F32 xd, U8 wr[ROWS], uint wrow[ROWS], uint lane, uint s, bool full, inout precise float acc[ROWS][NT]) {
-    uint a[NT], c[NT]; float dx[NT]; int sx[NT];
+void sb_step(F32 xd, U8 w, uint row, uint lane, uint s, bool full, inout precise float acc[NT]) {
+    uint lo, hi; float d, m;
+    qw_sb(w, row * rowb(p.cols) + s * SBB, lane, full, lo, hi, d, m);
     [[unroll]] for (uint t = 0; t < NT; t++) {
-        uint o = (t * p.cols + s * 256) / 4 + lane * 2;
-        a[t] = p.xq.v[o]; c[t] = p.xq.v[o + 1];
-        dx[t] = xd.v[(t * p.cols + s * 256) / 32 + (lane >> 2)];
-        sx[t] = MIN ? (dotPacked4x8EXT(0x01010101, int(a[t])) + dotPacked4x8EXT(0x01010101, int(c[t]))) : 0;
-    }
-    [[unroll]] for (uint r = 0; r < ROWS; r++) {
-        uint lo, hi; float d, m;
-        qw_sb(wr[r], wrow[r] * rowb(p.cols) + s * SBB, lane, full, lo, hi, d, m);
-        [[unroll]] for (uint t = 0; t < NT; t++) {
-            int dot = dotPacked4x8EXT(int(lo), int(a[t])) + dotPacked4x8EXT(int(hi), int(c[t]));
-            acc[r][t] = fma(d * dx[t], float(dot), acc[r][t]);
-            if (MIN) acc[r][t] = fma(-(m * dx[t]), float(sx[t]), acc[r][t]);  // types with a min
-        }
+        uint o = (t * p.cols + s * 256) / 4 + lane * 2, a = p.xq.v[o], c = p.xq.v[o + 1];
+        int dot = dotPacked4x8EXT(int(lo), int(a)) + dotPacked4x8EXT(int(hi), int(c));
+        int sx = MIN ? (dotPacked4x8EXT(0x01010101, int(a)) + dotPacked4x8EXT(0x01010101, int(c))) : 0;
+        float dx = xd.v[(t * p.cols + s * 256) / 32 + (lane >> 2)];
+        acc[t] = fma(d * dx, float(dot), acc[t]);
+        if (MIN) acc[t] = fma(-(m * dx), float(sx), acc[t]);  // types with a min
     }
 }
 
 void main() {
-    uint row0 = (gl_WorkGroupID.x * 8 + WARP) * ROWS, lane = LANE, tot = p.rows + p.rows2;
+    uint rpw = 8 / SPLIT, part = WARP % SPLIT;
+    uint row = gl_WorkGroupID.x * rpw + WARP / SPLIT, lane = LANE, tot = p.rows + p.rows2;
     load_tables();
-    if (row0 >= tot) return;
-    U8 wr[ROWS]; uint wrow[ROWS], lr[ROWS]; bool sec[ROWS];
-    [[unroll]] for (uint r = 0; r < ROWS; r++) {
-        uint row = min(row0 + r, tot - 1);  // past the end: recompute the last row, write nothing
-        sec[r] = row >= p.rows;
-        wr[r] = sec[r] ? U8(p.w2) : p.w;
-        lr[r] = sec[r] ? (row - p.rows) : row;
-        wrow[r] = (!sec[r] && uint64_t(p.ids) != 0) ? uint(p.ids.v[lr[r]]) : lr[r];
-    }
+    bool live = row < tot;
+    if (SPLIT == 1 && !live) return;
+    bool sec = row >= p.rows;
+    U8 w = sec ? U8(p.w2) : p.w;
+    uint lr = sec ? (row - p.rows) : row;
+    uint wrow = (!sec && uint64_t(p.ids) != 0) ? uint(p.ids.v[lr]) : lr;
     F32 xd = F32(uint64_t(p.xq) + NT * p.cols);
     uint nsb = p.cols >> 8;
-    precise float acc[ROWS][NT];
-    [[unroll]] for (uint r = 0; r < ROWS; r++) [[unroll]] for (uint t = 0; t < NT; t++) acc[r][t] = 0.0;
-    // Four super-blocks per iteration so their loads overlap (kernels.cu: unroll 4); the sums keep their order.
-    uint s = 0;
-    if (NT <= 4) {
-        for (; s + 4 <= nsb; s += 4) [[unroll]] for (uint j = 0; j < 4; j++) sb_rows(xd, wr, wrow, lane, s + j, true, acc);
+    precise float acc[NT];
+    [[unroll]] for (uint t = 0; t < NT; t++) acc[t] = 0.0;
+    if (SPLIT == 1) {
+        // Four super-blocks per iteration so their loads overlap (kernels.cu: unroll 4); the sums keep their order.
+        uint s = 0;
+        if (NT <= 4) {
+            for (; s + 4 <= nsb; s += 4) [[unroll]] for (uint j = 0; j < 4; j++) sb_step(xd, w, wrow, lane, s + j, true, acc);
+        }
+        for (; s + 2 <= nsb; s += 2) [[unroll]] for (uint j = 0; j < 2; j++) sb_step(xd, w, wrow, lane, s + j, true, acc);
+        for (; s < nsb; s++) sb_step(xd, w, wrow, lane, s, true, acc);
+    } else if (live) {
+        uint s = part;
+        for (; s + 3 * SPLIT < nsb; s += 4 * SPLIT) [[unroll]] for (uint j = 0; j < 4; j++) sb_step(xd, w, wrow, lane, s + j * SPLIT, true, acc);
+        for (; s < nsb; s += SPLIT) sb_step(xd, w, wrow, lane, s, true, acc);
     }
-    for (; s + 2 <= nsb; s += 2) [[unroll]] for (uint j = 0; j < 2; j++) sb_rows(xd, wr, wrow, lane, s + j, true, acc);
-    for (; s < nsb; s++) sb_rows(xd, wr, wrow, lane, s, true, acc);
-    if ((p.cols & 255) > lane * 8) sb_rows(xd, wr, wrow, lane, nsb, false, acc);
-    [[unroll]] for (uint r = 0; r < ROWS; r++) {
-        if (row0 + r >= tot) break;
-        F32 y = sec[r] ? F32(p.y2) : p.y;
-        uint ys = sec[r] ? p.rows2 : p.ys;
-        float sc = sec[r] ? p.sc2 : p.sc1;
+    if (live && (SPLIT == 1 || part == 0) && (p.cols & 255) > lane * 8) sb_step(xd, w, wrow, lane, nsb, false, acc);
+    F32 y = sec ? F32(p.y2) : p.y;
+    uint ys = sec ? p.rows2 : p.ys;
+    float sc = sec ? p.sc2 : p.sc1;
+    if (SPLIT == 1) {
         [[unroll]] for (uint t = 0; t < NT; t++) {
-            float v = warp_sum(acc[r][t]);
-            if (lane == 0) y.v[t * ys + lr[r]] = v * sc;
+            float a = warp_sum(acc[t]);
+            if (lane == 0) y.v[t * ys + lr] = a * sc;
+        }
+    } else {
+        [[unroll]] for (uint t = 0; t < NT; t++) {
+            float a = warp_sum(acc[t]);
+            if (lane == 0) gq_red[WARP * NT + t] = a;
+        }
+        barrier();
+        if (live && part == 0 && lane == 0) {
+            [[unroll]] for (uint t = 0; t < NT; t++) {
+                float a = 0.0;
+                for (uint k = 0; k < SPLIT; k++) a += gq_red[(WARP + k) * NT + t];
+                y.v[t * ys + lr] = a * sc;
+            }
         }
     }
 }

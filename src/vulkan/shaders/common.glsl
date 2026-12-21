@@ -13,6 +13,7 @@ layout(constant_id = 13) const bool RCP_D = false;
 #define LANE (W64 ? (gl_SubgroupInvocationID & 31u) : gl_SubgroupInvocationID)
 #define WARP (W64 ? (gl_SubgroupID * (gl_SubgroupSize / 32u) + gl_SubgroupInvocationID / 32u) : gl_SubgroupID)
 #define NWARPS ((gl_WorkGroupSize.x + 31u) / 32u)
+#define TURBO(N) (N >= 4u && N < 7u)
 
 layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 4) buffer I32 { int v[]; };
@@ -33,7 +34,12 @@ float fdiv(float a, float b) {
 }
 // Quantizer reciprocals on wave64 and AMD wave32: a correctly rounded double division keeps values on a
 // roundEven() tie from moving by one int8 step. Non-AMD wave32 keeps the fdiv path that its kernels were tuned with.
+#ifdef NO_FP64
+// Built with -DNO_FP64 for devices without shaderFloat64 (Intel Arc): no double anywhere, so the division is fdiv.
+float rcp_d(float a, float b) { return fdiv(a, b); }
+#else
 float rcp_d(float a, float b) { return (W64 || RCP_D) ? float(double(a) / double(b)) : fdiv(a, b); }
+#endif
 float sqrt_(float x) { float s = sqrt(x); precise float r = fma(fma(-s, s, x), fdiv(0.5, s), s); return x > 0.0 && !isinf(x) ? r : s; }
 
 // expf as CUDA compiles it (its PTX): x = j ln2 + r with j from a rounded-down fma, then ex2.approx(r) * 2^j.
@@ -120,8 +126,9 @@ layout(constant_id = 0) const bool LLAMA_Q8 = false;
 
 // KV cache rows (one per position and KV head) hold hd f16 values (KV_MODE 0), hd int8 values followed by hd / 32 f16 scales
 // (KV_MODE 1, `--kv q8`), hd/2 packed uint4 nibbles + hd/32 f16 scales (KV_MODE 2, `--kv q4`), or affine 2-bit codes
-// (hd/4 B) + hd/32 f16 scales + hd/32 f16 mins (KV_MODE 3, `--kv q2`). Offsets below count values.
-layout(constant_id = 15) const uint KV_MODE = 0u;   // K cache: 0 f16, 1 q8, 2 q4, 3 q2, 4 turbo4, 5 turbo3, 6 turbo2
+// (hd/4 B) + hd/32 f16 scales + hd/32 f16 mins (KV_MODE 3, `--kv q2`), or Q5_0 blocks of 32 values -- one f16 scale,
+// a u32 of 5th bits and 16 nibble bytes, 22 B per 32 values (KV_MODE 7, `--kv q5`). Offsets below count values.
+layout(constant_id = 15) const uint KV_MODE = 0u;   // K cache: 0 f16, 1 q8, 2 q4, 3 q2, 4 turbo4, 5 turbo3, 6 turbo2, 7 q5
 layout(constant_id = 16) const uint VKV_MODE = 0u;  // V cache: same encoding
 #include "tq.glsl"
 // Store x at value offset e; with quantized KV the 32 lanes of the subgroup hold one 32-value block.
@@ -157,6 +164,28 @@ void kv_put(U16 c, uint e, uint hd, float x, uint mode) {
         if ((w & 31u) == 0u) c.v[(r + hd / 2) / 2 + w / 32] = uint16_t(f2h(d));
         return;
     }
+    if (mode == 7u) {
+        // Q5_0: one f16 scale per 32-value block and 5-bit codes round(x / d) + 16 clamped to 0..31, value = (code - 16) * d.
+        float d = rcp_d(warp_max(abs(x)), 16.0);
+        float y = d == 0.0 ? 16.0 : rcp_d(x, d) + 16.0;
+        float qf = trunc(y);
+        if (abs(y - qf) >= 0.5) qf += sign(y);  // roundf: halves away from zero
+        uint q = uint(clamp(int(qf), 0, 31));
+        uint w = e % hd, rb = e / hd * ((hd / 32u) * 22u) + (w >> 5) * 22u;  // block base in bytes
+        uint bp = w & 31u, other = subgroupShuffleXor(q, 16u);
+        // Each pair shares a byte. Gather the high bits within each group of 16 lanes so a
+        // wave64 handles two independent blocks using only the shuffles we already require.
+        uint pair = (q & 15u) | ((other & 15u) << 4);
+        uint qh = ((q >> 4) | ((other >> 4) << 16)) << (bp & 15u);
+        for (uint o = 8u; o > 0u; o >>= 1u) qh |= subgroupShuffleXor(qh, o);
+        if (bp < 16u) U8(uint64_t(c)).v[rb + 6u + bp] = uint8_t(pair);
+        if (bp == 0u) {
+            c.v[rb / 2u] = uint16_t(f2h(d));
+            c.v[(rb + 2u) / 2u] = uint16_t(qh);
+            c.v[(rb + 4u) / 2u] = uint16_t(qh >> 16);
+        }
+        return;
+    }
     float d = rcp_d(warp_max(abs(x)), 127.0), y = d == 0.0 ? 0.0 : rcp_d(x, d), q = trunc(y);
     if (abs(y - q) >= 0.5) q += sign(y);  // roundf: halves away from zero
     uint w = e % hd, r = e / hd * (hd + hd / 16);
@@ -179,6 +208,16 @@ float ldkv(U16 c, uint off, uint hd, uint mode) {
         int q = int((w & 1u) == 0u ? (b & 15u) : (b >> 4)) - 8;
         return rh(float(q) * d);
     }
+    if (mode == 7u) {
+        // Q5_0 block of 32 values: f16 d @rb, LE u32 qh @rb + 2 (5th bit per block position), byte 6 + j carries
+        // element j in its lo nibble and element j + 16 in its hi nibble.
+        uint w = off % hd, rb = off / hd * ((hd / 32u) * 22u) + (w >> 5) * 22u;
+        float d = unpackHalf2x16(uint(c.v[rb / 2u])).x;
+        uint qh = uint(c.v[(rb + 2u) / 2u]) | (uint(c.v[(rb + 4u) / 2u]) << 16);
+        uint bp = w & 31u, bb = uint(U8(uint64_t(c)).v[rb + 6u + (bp & 15u)]);
+        uint code = (bp < 16u ? (bb & 15u) : (bb >> 4)) | ((qh >> bp) & 1u) << 4;
+        return rh(float(int(code) - 16) * d);
+    }
     uint w = off % hd, r = off / hd * (hd + hd / 16);
     float d = unpackHalf2x16(uint(c.v[(r + hd) / 2 + w / 32])).x;
     return rh(float(int(uint(U8(uint64_t(c)).v[r + w]) << 24) >> 24) * d);
@@ -196,6 +235,16 @@ uint ldkv2(U16 c, uint off, uint hd, uint mode) {
         uint w = off % hd, r = off / hd * (hd / 2 + hd / 16), b = uint(U8(uint64_t(c)).v[r + w / 2]);
         float d = unpackHalf2x16(uint(c.v[(r + hd / 2) / 2 + w / 32])).x;
         return packHalf2x16(vec2(rh(float(int(b & 15u) - 8) * d), rh(float(int(b >> 4) - 8) * d)));
+    }
+    if (mode == 7u) {
+        uint w = off % hd, rb = off / hd * ((hd / 32u) * 22u) + (w >> 5) * 22u;
+        float d = unpackHalf2x16(uint(c.v[rb / 2u])).x;
+        uint qh = uint(c.v[(rb + 2u) / 2u]) | (uint(c.v[(rb + 4u) / 2u]) << 16);
+        uint bp = w & 31u, p1 = bp + 1u;  // off even: both values are in one 32-value block
+        uint b0 = uint(U8(uint64_t(c)).v[rb + 6u + (bp & 15u)]), b1 = uint(U8(uint64_t(c)).v[rb + 6u + (p1 & 15u)]);
+        uint c0 = ((bp < 16u ? (b0 & 15u) : (b0 >> 4)) | ((qh >> bp) & 1u) << 4);
+        uint c1 = ((p1 < 16u ? (b1 & 15u) : (b1 >> 4)) | ((qh >> p1) & 1u) << 4);
+        return packHalf2x16(vec2(rh(float(int(c0) - 16) * d), rh(float(int(c1) - 16) * d)));
     }
     uint w = off % hd, r = off / hd * (hd + hd / 16), b = uint(c.v[(r + w) / 2]);
     float d = unpackHalf2x16(uint(c.v[(r + hd) / 2 + w / 32])).x;
@@ -220,6 +269,7 @@ uvec2 ldkv4(U16 c, uint off, uint hd, uint mode) {
         precise f16vec2 z = (unpackFloat2x16((((b >> 8) & 0x000Fu) | ((b & 0xF000u) << 4)) | 0x64006400u) - m) * d;
         return uvec2(packFloat2x16(a), packFloat2x16(z));
     }
+    if (mode == 7u) return uvec2(ldkv2(c, off, hd, mode), ldkv2(c, off + 2u, hd, mode));
     if (hd % 64 != 0) return uvec2(ldkv2(c, off, hd, mode), ldkv2(c, off + 2, hd, mode));
     uint w = off % hd, r = off / hd * (hd + hd / 16), b = U32(uint64_t(c)).v[(r + w) / 4];
     // q + 128 as the low mantissa bits of 1024 gives the f16 1152 + q, so q comes out exact without int -> float
@@ -230,6 +280,61 @@ uvec2 ldkv4(U16 c, uint off, uint hd, uint mode) {
     return uvec2(packFloat2x16(a), packFloat2x16(z));
 }
 
+#ifdef NO_FP64
+// The same sin and cos without double, for devices without shaderFloat64: float-float ("double-float") arithmetic, a pair
+// (hi, lo) of floats holding about 48 bits, built from fma-exact products. `precise` keeps the compiler from
+// reassociating the error terms away. The push constant `ts` is that pair (the host splits the f64 into hi and lo).
+#define POS_T float
+#define TS_T vec2
+#define TS_OF_F32(x) vec2((x), 0.0)
+vec2 df_fast_sum(float a, float b) { precise float s = a + b; precise float e = b - (s - a); return vec2(s, e); }  // |a| >= |b|
+vec2 df_two_sum(float a, float b) {
+    precise float s = a + b; precise float v = s - a; precise float e = (a - (s - v)) + (b - v);
+    return vec2(s, e);
+}
+// No fma anywhere in here: it is a GLSL.std.450 extended instruction, which `precise` (SPIR-V NoContraction, arithmetic
+// instructions only) cannot cover, and Mesa's optimizer merges two fmas sharing a factor into one (a.y * b + (a.x * b - p)
+// becomes (a.y + a.x) * b - p), which drops the low part. The exact product error is Dekker's, from Veltkamp splits.
+vec2 df_split(float a) { precise float t = 4097.0 * a; precise float hi = t - (t - a); precise float lo = a - hi; return vec2(hi, lo); }
+vec2 df_two_prod(float a, float b) {
+    precise float p = a * b;
+    vec2 sa = df_split(a), sb = df_split(b);
+    precise float e = ((sa.x * sb.x - p) + sa.x * sb.y + sa.y * sb.x) + sa.y * sb.y;
+    return vec2(p, e);
+}
+vec2 df_add(vec2 a, vec2 b) { vec2 s = df_two_sum(a.x, b.x); precise float e = s.y + (a.y + b.y); return df_fast_sum(s.x, e); }
+vec2 df_mul(vec2 a, vec2 b) {
+    vec2 p = df_two_prod(a.x, b.x); precise float e = p.y + (a.x * b.y + a.y * b.x);
+    return df_fast_sum(p.x, e);
+}
+vec2 df_mulf(vec2 a, float b) { vec2 p = df_two_prod(a.x, b); precise float e = p.y + a.y * b; return df_fast_sum(p.x, e); }
+// pi / 2 as three floats (about 72 bits) and the Taylor coefficients 1 / (2j (2j + 1)) and 1 / ((2j - 1) 2j), j = 1..8.
+const float PIO2_1 = 1.57079637, PIO2_2 = -4.37113883e-08, PIO2_3 = -1.71512451e-15;
+const vec2 ROPE_S[8] = vec2[8](vec2(0.166666672, -4.96705388e-09), vec2(0.0500000007, -7.45058071e-10), vec2(0.0238095243, -4.43486942e-10), vec2(0.013888889, -1.03480287e-10), vec2(0.0090909088, 2.87863344e-10), vec2(0.00641025649, -8.3580233e-11), vec2(0.00476190494, -1.81829649e-10), vec2(0.0036764706, -1.36959203e-11));
+const vec2 ROPE_C[8] = vec2[8](vec2(0.5, 0.0), vec2(0.0833333358, -2.48352694e-09), vec2(0.0333333351, -1.73846881e-09), vec2(0.0178571437, -7.982765e-10), vec2(0.0111111114, -2.69048755e-10), vec2(0.0075757578, -2.25775176e-10), vec2(0.00549450563, -1.38163245e-10), vec2(0.00416666688, -2.17308602e-10));
+void rope_cs(float pos, vec2 ts, uint i, out float sn, out float cs) {
+    vec2 f = vec2(1.0, 0.0), b = ts;
+    for (uint e = i; e > 0; e >>= 1, b = df_mul(b, b)) if ((e & 1) != 0) f = df_mul(f, b);
+    vec2 theta = df_mulf(f, pos);
+    float k = roundEven(theta.x * 0.63661977236758134);  // 2 / pi; pos < 2^24, so k is exact
+    vec2 y = df_add(theta, -df_two_prod(k, PIO2_1));
+    y = df_add(y, -df_two_prod(k, PIO2_2));
+    precise float k3 = -k * PIO2_3;
+    y = df_add(y, vec2(k3, 0.0));
+    vec2 y2 = df_mul(y, y);
+    vec2 s = vec2(1.0, 0.0), c = vec2(1.0, 0.0);  // Taylor to y^17 and y^16 on |y| <= pi / 4
+    for (int j = 8; j >= 1; j--) {
+        s = df_add(vec2(1.0, 0.0), -df_mul(df_mul(y2, ROPE_S[j - 1]), s));
+        c = df_add(vec2(1.0, 0.0), -df_mul(df_mul(y2, ROPE_C[j - 1]), c));
+    }
+    s = df_mul(s, y);
+    int q = int(k) & 3;
+    sn = q == 0 ? s.x : q == 1 ? c.x : q == 2 ? -s.x : -c.x; cs = q == 0 ? c.x : q == 1 ? -s.x : q == 2 ? -c.x : s.x;
+}
+#else
+#define POS_T double
+#define TS_T double
+#define TS_OF_F32(x) double(x)
 // sin and cos of theta = pos * ts^i (ts = base^(-2 / n_rot) from the host) in f64, as the CPU and CUDA take them
 // (GLSL has no f64 pow, sin or cos).
 void rope_cs(double pos, double ts, uint i, out float sn, out float cs) {
@@ -245,6 +350,8 @@ void rope_cs(double pos, double ts, uint i, out float sn, out float cs) {
     int q = int(k) & 3;
     sn = float(q == 0 ? s : q == 1 ? c : q == 2 ? -s : -c); cs = float(q == 0 ? c : q == 1 ? -s : q == 2 ? -c : s);
 }
+
+#endif
 
 // Quantize x[0, n) (times sc * w[i] when w is not null, or silu(x) * u when u is not null) to int8 at q (as words, from word qo) with per-32 scales at
 // d[do_]; the whole workgroup takes part. As quant_x in kernels.cu; reading x, not an output just written, needs no
@@ -283,7 +390,7 @@ void quant_x(F32 x, uint xo, uint n, F32 w, float sc, F32 u, U32 q, uint qo, F32
 
 // Mode-dispatched entry points. The *_k / *_v wrappers keep the non-turbo half bit-identical in mixed layouts.
 void kv_put_ex(U16 c, uint e, uint hd, float x, float norm, bool valid, uint mode, uint bits) {
-    if (mode >= 4u) { tq_put(c, e, hd, x, norm, valid, bits, ((e / hd) & 7u) * 8u + ((e % hd) >> 7u)); return; }
+    if (mode >= 4u && mode < 7u) { tq_put(c, e, hd, x, norm, valid, bits, gl_LocalInvocationID.x >> 7u); return; }
     if (!valid) return;
     kv_put(c, e, hd, x, mode);
 }
@@ -293,9 +400,9 @@ void kv_put_tq_which(U16 c, uint e, uint hd, float x, float norm, bool valid, ui
     uint m = which == 0u ? KV_MODE : VKV_MODE, b = which == 0u ? TQ_KBITS : TQ_VBITS;
     kv_put_ex(c, e, hd, x, norm, valid, m, b);
 }
-float ldkv_k(U16 c, uint off, uint hd) { return KV_MODE >= 4u ? tq_ldkv(c, off, hd, TQ_KBITS) : ldkv(c, off, hd, KV_MODE); }
-float ldkv_v(U16 c, uint off, uint hd) { return VKV_MODE >= 4u ? tq_ldkv(c, off, hd, TQ_VBITS) : ldkv(c, off, hd, VKV_MODE); }
-uint ldkv2_k(U16 c, uint off, uint hd) { return KV_MODE >= 4u ? tq_ldkv2(c, off, hd, TQ_KBITS) : ldkv2(c, off, hd, KV_MODE); }
-uint ldkv2_v(U16 c, uint off, uint hd) { return VKV_MODE >= 4u ? tq_ldkv2(c, off, hd, TQ_VBITS) : ldkv2(c, off, hd, VKV_MODE); }
-uvec2 ldkv4_k(U16 c, uint off, uint hd) { return KV_MODE >= 4u ? tq_ldkv4(c, off, hd, TQ_KBITS) : ldkv4(c, off, hd, KV_MODE); }
-uvec2 ldkv4_v(U16 c, uint off, uint hd) { return VKV_MODE >= 4u ? tq_ldkv4(c, off, hd, TQ_VBITS) : ldkv4(c, off, hd, VKV_MODE); }
+float ldkv_k(U16 c, uint off, uint hd) { return TURBO(KV_MODE) ? tq_ldkv(c, off, hd, TQ_KBITS) : ldkv(c, off, hd, KV_MODE); }
+float ldkv_v(U16 c, uint off, uint hd) { return TURBO(VKV_MODE) ? tq_ldkv(c, off, hd, TQ_VBITS) : ldkv(c, off, hd, VKV_MODE); }
+uint ldkv2_k(U16 c, uint off, uint hd) { return TURBO(KV_MODE) ? tq_ldkv2(c, off, hd, TQ_KBITS) : ldkv2(c, off, hd, KV_MODE); }
+uint ldkv2_v(U16 c, uint off, uint hd) { return TURBO(VKV_MODE) ? tq_ldkv2(c, off, hd, TQ_VBITS) : ldkv2(c, off, hd, VKV_MODE); }
+uvec2 ldkv4_k(U16 c, uint off, uint hd) { return TURBO(KV_MODE) ? tq_ldkv4(c, off, hd, TQ_KBITS) : ldkv4(c, off, hd, KV_MODE); }
+uvec2 ldkv4_v(U16 c, uint off, uint hd) { return TURBO(VKV_MODE) ? tq_ldkv4(c, off, hd, TQ_VBITS) : ldkv4(c, off, hd, VKV_MODE); }

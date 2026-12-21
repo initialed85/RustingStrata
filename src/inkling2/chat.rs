@@ -514,11 +514,14 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, opts: Inkling2O
     // reused only when the images that start in it are the same ones. `encoded` keeps the last request's encodings.
     let (mut turn_ckpt, mut ckpt_imgs, mut cur_imgs): (Option<(Checkpoint, Vec<f32>)>, Vec<u64>, Vec<u64>) = (None, vec![], vec![]);
     let mut encoded: std::collections::HashMap<u64, ((usize, usize), Vec<Vec<f32>>)> = Default::default();
+    let mut req_seq = 0u64;
     Ok(Box::new(move |c: &mut std::net::TcpStream, q: &crate::serve::ChatRequest| {
+        req_seq += 1;
         let effort = parse_effort(q.reasoning_effort.as_deref(), q.think, opts.think_default)?;
         let (mut grids, mut embs, mut hashes) = (vec![], vec![], vec![]);
         let mut fresh = std::collections::HashMap::new();
         for src in q.messages.iter().flat_map(|msg| &msg.images) {
+            anyhow::ensure!(crate::chat::video_source(src).is_none(), "video input is not supported for inkling2");
             let h = { use std::hash::{Hash, Hasher}; let mut s = std::collections::hash_map::DefaultHasher::new(); src.hash(&mut s); s.finish() };
             let e = match encoded.get(&h).or_else(|| fresh.get(&h)) {
                 Some(e) => e.clone(),
@@ -544,15 +547,18 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, opts: Inkling2O
         let same = |k: usize, cached: &[u64]| { let n = starts.iter().filter(|&&s| s < k).count(); cached.len() >= n && cached[..n] == hashes[..n] };
         let t = std::time::Instant::now();
         if q.stream && !q.head_sent { let _ = write!(c, "{}", crate::serve::sse_head(c)); }
-        let (keep, logits) = crate::serve::alive(c, q.stream, || if m.toks.len() < ids.len() && ids.starts_with(&m.toks) && same(m.toks.len(), &cur_imgs) {
+        let (keep, logits) = crate::serve::alive_prompt(c, q, name, ids.len(), || if m.toks.len() < ids.len() && ids.starts_with(&m.toks) && same(m.toks.len(), &cur_imgs) {
             let k = m.toks.len();
+            crate::term::reused(k);
             (k, m.prefill_embds(&seq[k..]))
         } else if let Some((ck, ck_logits)) = &turn_ckpt && ck.toks.len() <= ids.len() && ids.starts_with(&ck.toks) && same(ck.toks.len(), &ckpt_imgs) {
             let k = ck.toks.len();
             m.restore(ck);
+            crate::term::reused(k);
             (k, if k == ids.len() { ck_logits.clone() } else { m.prefill_embds(&seq[k..]) })
         } else {
             m.reset();
+            crate::term::reused(0);
             (0, m.prefill_embds(&seq))
         });
         cur_imgs = hashes;
@@ -595,7 +601,7 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, opts: Inkling2O
             !q.stream || write!(c, "data: {}\n\n", chunk(json!({key: s}), None)).is_ok()
         });
         let calls: Vec<_> = bodies.iter().filter_map(|b| parse_call(b)).enumerate().map(|(k, (f, a))| {
-            let mut c = json!({"id": format!("call_{k}"), "type": "function", "function": {"name": f, "arguments": a}});
+            let mut c = json!({"id": format!("call_{req_seq}_{k}"), "type": "function", "function": {"name": f, "arguments": a}});
             if q.stream { c["index"] = k.into(); }
             c
         }).collect();

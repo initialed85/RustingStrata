@@ -54,10 +54,10 @@ fn vulkan_hc_read_fused_matches() {
             assert_eq!(done, fused);
             if !fused {
                 match pr {
-                    Some((o, c)) => g.hc_write_norm(r.addr(), o, inj.addr(), wn.ptr, xn.addr(), n, hc, nt, c, eps, cnt.addr()).unwrap(),
-                    None => g.rms_norm_streams(r.addr(), wn.ptr, xn.addr(), n, hc, nt, eps).unwrap(),
+                    Some((o, c)) => g.hc_write_norm(r.addr(), o, inj.addr(), wn.ptr, xn.addr(), n, hc, nt, c, eps, cnt.addr(), 0).unwrap(),
+                    None => g.rms_norm_streams(r.addr(), wn.ptr, xn.addr(), n, hc, nt, eps, 0).unwrap(),
                 }
-                assert!(g.gemvq2_silu_n(&wd, &wi, xn.addr(), d, lo.addr(), inj.addr(), nt, 1.0 / hc as f32).unwrap());
+                assert!(g.gemvq2_silu(&wd, &wi, xn.addr(), 0, lo.addr(), inj.addr(), 1.0 / hc as f32, nt).unwrap());
                 g.gemvq(&wu, lo.addr(), rank, 0, hg.addr(), d, nt).unwrap();
                 g.hc_mix_q(xn.addr(), hg.addr(), h.addr(), n, hc, nt, hq.addr()).unwrap();
             }
@@ -138,8 +138,8 @@ fn vulkan_hc_read_speed() {
             let (wd, wi, wu) = &ws[i % nw];
             let pr = Some((o.addr(), true));
             if !g.hc_read_fused(r.addr(), pr, &wn, wd, wi, wu, xn.addr(), lo.addr(), inj.addr(), hg.addr(), h.addr(), hq.addr(), cnt.addr(), n, hc, 1, eps).unwrap() {
-                g.hc_write_norm(r.addr(), o.addr(), inj.addr(), wn.ptr, xn.addr(), n, hc, 1, true, eps, cnt.addr()).unwrap();
-                assert!(g.gemvq2_silu_n(wd, wi, xn.addr(), d, lo.addr(), inj.addr(), 1, 0.25).unwrap());
+                g.hc_write_norm(r.addr(), o.addr(), inj.addr(), wn.ptr, xn.addr(), n, hc, 1, true, eps, cnt.addr(), 0).unwrap();
+                assert!(g.gemvq2_silu(wd, wi, xn.addr(), 0, lo.addr(), inj.addr(), 0.25, 1).unwrap());
                 g.gemvq(wu, lo.addr(), rank, 0, hg.addr(), d, 1).unwrap();
                 g.hc_mix_q(xn.addr(), hg.addr(), h.addr(), n, hc, 1, hq.addr()).unwrap();
             }
