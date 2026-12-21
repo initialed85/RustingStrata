@@ -2691,13 +2691,15 @@ impl Backend for Vk {
     }
     fn moe_down_combine(&self, ty: GgmlType, rows: usize, cols: usize, w: u64, stride: usize, slots: u64, k: usize, h: u64, ye: u64, xq: u64,
                         x: u64, wh: u64, sh: u64, sg: u64, mb: u64, y_off: usize, step: u64, t: usize) -> anyhow::Result<()> {
-        if let Some((spec, rps)) = self.moe_g_spec(ty, cols, 1, h).filter(|_| t == 1 && mb == 0 && k <= 32 && moe_g_fuse()) {
-            // moe_down_g: k subgroups a workgroup (constant 7), one per slot.
+        if let Some((spec, rps)) = self.moe_g_spec(ty, cols, 1, h).filter(|_| mb == 0 && k <= 32 && moe_g_fuse()) {
+            // moe_down_g: k subgroups a workgroup (constant 7), one per slot; grid.y is the token, and the kernel takes
+            // each token's slots, router weights and output row by tk, so a verify of two (or more) fuses the down GEMV
+            // and the combine per token instead of paying a moe_gemv pass plus a moe_combine dispatch per layer.
             let spec = [&spec[..7], &[32 * k as u32], &spec[8..]].concat();
             return self.run("moe_down_g", &spec, [rows.div_ceil(rps), t, 1], &[&w, &slots, &h, &x, &wh, &sh, &sg, &(stride as u64),
                 &(rows as u32), &(cols as u32), &(k as u32)]);
         }
-        if t > 1 || xq == 0 || cols % 256 != 0 || k > 32 || self.moe_g_spec(ty, cols, t, h).is_some() {  // t > 1 deduplicates shared experts across tokens in moe_gemv
+        if t > 1 || xq == 0 || cols % 256 != 0 || k > 32 || self.moe_g_spec(ty, cols, t, h).is_some() {  // a verify whose down experts moe_down_g does not take (or with dedup on: moe_gemv groups the shared experts of the tokens)
             self.moe_gemv_nm(ty, rows, cols, w, stride, slots, t * k, h, cols, 1, ye, None, xq, t)?;
             return self.moe_combine(x, ye, wh, k, sh, sg, mb, y_off, step, slots, rows, t);
         }
