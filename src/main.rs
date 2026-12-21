@@ -5569,6 +5569,11 @@ fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut log
         fed.extend_from_slice(&toks);
         macro_rules! feed { () => { if std::mem::take(&mut feed) { match r {
             Runner::Slot(c) if !c.mtp && free && smp.temp <= 0.0 => ahead = Some(c.step(next, false)?.1),
+            // A sampled (or grammar-bound) plain slot picks its next token from the logits, so the step must refresh
+            // them here; without this arm such a slot falls into the no-op below and re-samples the same stale logits
+            // every step, producing a deterministic repetition loop. The no-op arm is for MTP slots only (they already
+            // stepped in the match above and never set `feed`).
+            Runner::Slot(c) if !c.mtp => logits = r.step(next)?,
             Runner::Slot(_) => {},
             _ => logits = r.step(next)?,
         } } } }
