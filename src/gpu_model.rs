@@ -1177,7 +1177,10 @@ impl<'a> GpuModel<'a> {
         if gpus.len() == 1 {
             let g = gpus.into_iter().next().unwrap();
             let margin = vram_margin[0];
-            let (kk, nn) = if ns > 1 { (0, ns) } else { (k, 1) };
+            // STRATA_PARALLEL_MTP makes the MTP head per-slot (its KV is a per-slot Vec and `use_slot` swaps the
+            // draft state), so the head loads for every slot here too; `k` is already 0 unless that flag is set
+            // (resolve_flags zeroes --mtp under --parallel without it), so default --parallel N --mtp 0 is unchanged.
+            let (kk, nn) = if ns > 1 { (k, ns) } else { (k, 1) };
             return Self::load_part(m, g, ctx, chunk, margin, kk, start..n, nn, auto);
         }
         let rates = gpus.iter().map(|g| copy_rate(g.as_ref())).collect::<anyhow::Result<Vec<_>>>()?;
