@@ -710,3 +710,54 @@ without explicit merge sequencing.
    in the results doc; decide whether `STRATA_BATCH_MIN` / chunk changes give free wins.
 3. Kick off Phase 1A/1B/1C in parallel subagents on isolated worktrees off the
    rebased base; merge and paired-cutover after tests.
+
+## Phase 1A spec — cross-slot batched verify + MoE expert-collision (the real 4-way MTP win)
+
+Root cause of the 1C regression (measured, `rdna4-perf-1c`): with `--parallel 4`, the
+scheduler runs each active slot's `spec_step` **serially** — 4 separate full forwards per
+round, each reading the routed expert weights for its own token. The batched plain path
+(`step_rows`, nt=4) reads the weights **once** for all 4 rows. Expert weight traffic
+(~481 MB/token) dominates decode, so 4 serial reads lose to 1 batched read (~10-15%
+aggregate regression; 65.4 vs 54.5-61.4 tok/s).
+
+Two independent levers, both needed for the headline win:
+
+**1A-1 cross-slot batched verify (scheduler + multi-token-per-slot forward).**
+Batch the active slots' draft+verify into as few forwards as possible instead of one per
+slot:
+- Batched draft: the MTP head is one layer with per-slot KV (`MtpHead.kc/vc[ns]`) and now
+  per-slot state (`use_slot`). Run the draft for all active slots in one forward (rows =
+  slots), reusing the `rows_pass` per-(slot,pos) state indexing.
+- Batched verify: one forward over `sum(1 + kept)` candidate rows, each row tagged with
+  its (slot, within-slot position) so attention/recurrent state and KV writes resolve per
+  slot, and a slot's consecutive candidate tokens see each other's KV (as single-slot
+  `verify` does). This is the missing "multiple tokens per slot in one batched forward"
+  path: `step_rows` is strictly 1 token/slot; `step_batch`'s consecutive-position rows
+  only work for plain dense models (`bt`), not Qwen4's hc/QSA/expert layers.
+- Scheduler: when `STRATA_PARALLEL_MTP` and >=2 slots step in a round, gather drafts,
+  run one batched verify, dispatch per-row accepted tokens back through `Job::Step`.
+- Correctness: greedy must stay byte-identical to `--mtp 0` per slot (extend the
+  existing greedy-identity test to 4 slots); sampled rejection sampling per slot over the
+  batched logits (replaces the current approximate greedy-accept path).
+
+**1A-2 MoE expert-collision grouping (kernel).** `moe_gemv` (kernels.cu ~1324/1392)
+launches grid (row-blocks, k, pair) and reads `ids`-selected expert weights per row, so
+two rows routing to the same expert read it twice. Group/collapse rows sharing an expert
+so each expert's weights are read once per layer and applied to all its rows (exl3's
+"token-collision MoE decode"; the Apple `moe_gemv_g` block-major ordering, commit
+`ef79301b`, is the same idea). Helps 4-way `step_rows` today (independent of MTP) and
+makes batched verify cheaper. Qwen4: 256 experts, top-8, 4-16 rows => frequent collisions.
+
+**1A-3 (optional) small-M int8 WMMA decode/verify GEMV.** `gemvq_pair` splits nt>4 into
+chunks of 4 (`gemvq_part`, weights re-read per chunk). A 2-16 row int8 WMMA path (stage
+the weight tile once in LDS, WMMA over rows) would cut DFlash2 (nt=8/16) verify cost and
+any batched verify. Only if 1A-1/1A-2 leave verify on the critical path; exl3 measured
++16-29% from this on their baseline.
+
+Acceptance: 4-way greedy decode aggregate > `step_rows` no-MTP (65 tok/s) with MTP on;
+greedy byte-identical per slot; DFlash2 (Phase 3) re-testable at nt=8/16; no state-handoff
+regression; paired cutover both boxes.
+
+Status: design captured 2026-12-21; implementation is a multi-session kernel+scheduler
+project (GPU iteration required). 1C plumbing (`rdna4-perf-1c`) is the prerequisite and
+is done/validated.
