@@ -165,6 +165,7 @@ const SPV: &[(&str, &[u8])] = &[
 /// float-float arithmetic and `fdiv`, no Float64 capability. A device without shaderFloat64 (Intel Arc) runs these.
 const SPV_NOFP64: &[(&str, &[u8])] = &[
     ("attn_merge", include_bytes!("spv/attn_merge_nofp64.spv")),
+    ("hc_mix", include_bytes!("spv/hc_mix_nofp64.spv")),
     ("ink_clip", include_bytes!("spv/ink_clip_nofp64.spv")),
     ("kv_store", include_bytes!("spv/kv_store_nofp64.spv")),
     ("norm_gate", include_bytes!("spv/norm_gate_nofp64.spv")),

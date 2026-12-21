@@ -117,6 +117,9 @@ work on the old base.
   - Adopted upstream `SPV_NOFP64` (`*_nofp64.spv`) + 32-lane subgroup support; removed
     fork `src/vulkan/spv_nof64/` and `tools/gen_spirv_nof64.sh`. All 92 shaders compile
     cleanly with `tools/gen_spirv.sh`.
+  - Found and fixed an upstream no-fp64 gap: `hc_mix` still carried `OpCapability Float64`
+    and was absent from upstream's `SPV_NOFP64`/`gen_spirv.sh` list (the fork had it in
+    `spv_nof64/`). Added `hc_mix_nofp64.spv` and the list entry; verified it has no Float64.
   - Dropped fork's opt-in `gemv_q` ROWS specialization in favour of upstream's `SPLIT`
     variant in `gemv_q.comp`; dropped fork `gemvq2_silu_n` in favour of upstream
     `gemvq2_silu(..., xq, nt)` (Vulkan override uses `gemv_g` when `xq == 0`, otherwise
