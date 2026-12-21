@@ -46,3 +46,30 @@ Fixes found while validating the merge (both in this branch):
 Remaining Mac prefill gap ~10% vs old binary (579 vs 650 at pp 2048) — investigate as Phase 2B (candidate: upstream
 `rms_norm`/tile2/gemm_mma changes); decode is at parity/better. Mac vision-encode LaunchAgent
 `local.rustingstrata.vision` remains loaded by launchd; serve prod was stopped for testing.
+
+## Phase 1C progress — MTP under `--parallel` (branch `rdna4-perf-1c`, 2026-12-21)
+
+Implements per-slot MTP draft state and a `STRATA_PARALLEL_MTP=1` greedy speculative
+path under `--parallel` (Linux RX 9070 XT, Qwen4-35B-A3B-UD-Q3_K_XL, `--ctx 131072
+--k q8 --v q4 --chunk 4096`, dev server `:18088`).
+
+- Per-slot: `MtpHead` pos/pend/adaptive-window/shortlist/sel_row now travel with the
+  slot (`Seq`/`use_slot`); `saved_x` is one buffer per slot. `GpuModel::spec_step_slot`
+  drafts+verifies one slot greedily and returns kept drafts, the greedy next token and
+  the last row's logits.
+- `resolve_flags`/load accept `--mtp` with `--parallel` behind the env flag; the
+  scheduler runs per-slot spec steps instead of `step_rows` (which requires no MTP
+  head). `Job::Step`/`Client::step` carry the kept drafts; `decode()` emits them.
+- Validation: release build + `cargo check --all-targets` clean; `sched_prefill_tests`
+  and `parallel_mtp_are_explained` pass. Greedy determinism confirmed (same prompt
+  twice -> identical output). No errors/panics over repeated 4-way runs.
+- 4-way greedy probe (~2.8k-token prompts, 128 tok out, temp 0): aggregate **54-59
+  tok/s** vs ~51 for the no-MTP parallel path — a modest gain. **Caveat:** the
+  scheduler runs each slot's spec step *serially*; there is no cross-slot batched
+  verify yet, so the large single-slot MTP win (145-149 tok/s vs 95-100) is not
+  realised at 4-way concurrency. Cross-slot batched verify needs the Phase 1A multi-row
+  kernels. Sampled rejection sampling across slots is approximate (drafts accepted
+  greedily, client samples from returned logits) — hence the opt-in/greedy focus.
+
+Next for 1C: batch draft+verify across active slots in one multi-row forward (with
+1A), and wire sampled rejection sampling for the parallel path.
