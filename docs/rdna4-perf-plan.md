@@ -146,6 +146,12 @@ work on the old base.
   - **Not yet done:** macOS build/check, actual model GPU runs on both boxes, state-handoff
     roundtrip on the new base, re-baselining. Live binaries remain `5ca69863` until then.
 
+## 0.1 Plan / todo sync (pi)
+
+The pi session todo list mirrors this plan: t1 Phase 0.0 (done), t2 Phase 0 (done),
+t3 Phase 1C, t4 Phase 1A, t5 Phase 1B, t6 Phase 2A, t7 Phase 2B, t8 Phase 3, t9 Phase 4.
+This file remains the source of truth for details; the todos are the resume/progress record.
+
 ## 1. Objectives and success targets
 
 Raise production decode throughput and long-context prefill on both boxes without
