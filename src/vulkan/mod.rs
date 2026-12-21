@@ -163,6 +163,21 @@ const SPV: &[(&str, &[u8])] = &[
 
 /// The kernels that use `double` (RoPE angles, quantizer reciprocals), built again with `-DNO_FP64` by `tools/gen_spirv.sh`:
 /// float-float arithmetic and `fdiv`, no Float64 capability. A device without shaderFloat64 (Intel Arc) runs these.
+const SPV_NOF64: &[(&str, &[u8])] = &[
+    ("attn_merge", include_bytes!("spv_nof64/attn_merge.spv")),
+    ("hc_mix", include_bytes!("spv_nof64/hc_mix.spv")),
+    ("ink_clip", include_bytes!("spv_nof64/ink_clip.spv")),
+    ("kv_store", include_bytes!("spv_nof64/kv_store.spv")),
+    ("norm_gate", include_bytes!("spv_nof64/norm_gate.spv")),
+    ("qsa_pool", include_bytes!("spv_nof64/qsa_pool.spv")),
+    ("quant_q8", include_bytes!("spv_nof64/quant_q8.spv")),
+    ("quant_xq", include_bytes!("spv_nof64/quant_xq.spv")),
+    ("rms_norm", include_bytes!("spv_nof64/rms_norm.spv")),
+    ("rope_neox", include_bytes!("spv_nof64/rope_neox.spv")),
+    ("situ_q", include_bytes!("spv_nof64/situ_q.spv")),
+    ("vit_rope", include_bytes!("spv_nof64/vit_rope.spv")),
+];
+
 const SPV_NOFP64: &[(&str, &[u8])] = &[
     ("attn_merge", include_bytes!("spv/attn_merge_nofp64.spv")),
     ("hc_mix", include_bytes!("spv/hc_mix_nofp64.spv")),
@@ -1140,7 +1155,9 @@ impl Inner {
             };
             return self.pipeline_msl(st, name, spec, over.as_deref().unwrap_or(src), wg);
         }
-        let code: &[u8] = (if self.fp64 { None } else { SPV_NOFP64.iter().find(|s| s.0 == name) })
+        let code: &[u8] = (if self.fp64 { None } else if self.apple { SPV_NOF64.iter().find(|s| s.0 == name) }
+            else { SPV_NOFP64.iter().find(|s| s.0 == name) })
+            .or_else(|| (if self.fp64 { None } else { SPV_NOFP64.iter().find(|s| s.0 == name) }))
             .or_else(|| SPV.iter().find(|s| s.0 == name)).with_context(|| format!("no Vulkan kernel {name}"))?.1;
         // One choke point for Workgroup shared memory: the driver creates such a pipeline and faults at dispatch.
         spv_smem::check_shared_memory(name, spec, self.kv_k_mode, self.kv_v_mode, self.smem_limit)?;

@@ -34,8 +34,8 @@ float fdiv(float a, float b) {
 }
 // Quantizer reciprocals on wave64 and AMD wave32: a correctly rounded double division keeps values on a
 // roundEven() tie from moving by one int8 step. Non-AMD wave32 keeps the fdiv path that its kernels were tuned with.
-#ifdef NO_FP64
-// Built with -DNO_FP64 for devices without shaderFloat64 (Intel Arc): no double anywhere, so the division is fdiv.
+#if defined(NO_FP64) || defined(NO_FP64_FAST)
+// Built with -DNO_FP64 (or NO_FP64_FAST) for devices without shaderFloat64: no double anywhere, so the division is fdiv.
 float rcp_d(float a, float b) { return fdiv(a, b); }
 #else
 float rcp_d(float a, float b) { return (W64 || RCP_D) ? float(double(a) / double(b)) : fdiv(a, b); }
@@ -280,7 +280,28 @@ uvec2 ldkv4(U16 c, uint off, uint hd, uint mode) {
     return uvec2(packFloat2x16(a), packFloat2x16(z));
 }
 
-#ifdef NO_FP64
+#if defined(NO_FP64_FAST)
+// Apple/MoltenVK fast path: no double and no double-float emulation, the same f32 Taylor RoPE the old fork compiled for
+// MoltenVK (f32 trig costs ~30% of decode on an M2 Max vs the double-float pair). The push-constant `ts` stays a vec2
+// (hi, lo) so the layout matches the accurate NO_FP64 build the host pads with `Ts`.
+#define POS_T float
+#define TS_T vec2
+#define TS_OF_F32(x) vec2((x), 0.0)
+void rope_cs(float pos, vec2 ts, uint i, out float sn, out float cs) {
+    float b = ts.x;
+    float f = 1.0;
+    for (uint e = i; e > 0; e >>= 1, b *= b) if ((e & 1) != 0) f *= b;
+    float theta = pos * f, k = roundEven(theta * 0.63661977236758134);
+    float y = fma(-k, 1.5707963267948966, theta);
+    y = fma(-k, 6.123233995736766e-17, y);
+    float y2 = y * y;
+    float s = 1.0, c = 1.0;
+    for (int j = 8; j >= 1; j--) { s = 1.0 - y2 / float(2 * j * (2 * j + 1)) * s; c = 1.0 - y2 / float((2 * j - 1) * 2 * j) * c; }
+    s *= y;
+    int q = int(k) & 3;
+    sn = q == 0 ? s : q == 1 ? c : q == 2 ? -s : -c; cs = q == 0 ? c : q == 1 ? -s : q == 2 ? -c : s;
+}
+#elif defined(NO_FP64)
 // The same sin and cos without double, for devices without shaderFloat64: float-float ("double-float") arithmetic, a pair
 // (hi, lo) of floats holding about 48 bits, built from fma-exact products. `precise` keeps the compiler from
 // reassociating the error terms away. The push constant `ts` is that pair (the host splits the f64 into hi and lo).

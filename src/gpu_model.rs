@@ -4211,7 +4211,7 @@ impl<'a> GpuModel<'a> {
             Some(inj) => {
                 // Pre-quantize wide multi-token `xn` once into unused `a.hg` (4*nt*d bytes >= 9/8*nt*d bytes)
                 // so gemvn runs with 0 dynamic smem instead of re-quantizing across every block.
-                let xq = if xq == 0 && nt >= 2 && d >= 4096 && d % 32 == 0
+                let xq = if xq == 0 && g.name() != "vulkan" && nt >= 2 && d >= 4096 && d % 32 == 0
                     && !hr.down.ty.float_x()
                 {
                     g.quant_xq(a.xn, d, d, nt, a.hg)?;
@@ -4225,7 +4225,7 @@ impl<'a> GpuModel<'a> {
         if a.gemm || !g.hc_up_mix_q(&hr.up, a.lo, a.xn, a.h, ne, hc, nt, a.hq)? {
             // Pre-quantize multi-token `a.lo` once into unused `a.hq` (written on the next line by hc_mix_q)
             // so gemvn skips redundant per-block quantizations and barriers on `hr.up`.
-            if !a.gemm && nt >= 2 && a.hq != 0 && c.hc_rank <= ne && c.hc_rank % 32 == 0
+            if !a.gemm && g.name() != "vulkan" && nt >= 2 && a.hq != 0 && c.hc_rank <= ne && c.hc_rank % 32 == 0
                 && !hr.up.ty.float_x()
             {
                 g.quant_xq(a.lo, c.hc_rank, c.hc_rank, nt, a.hq)?;
