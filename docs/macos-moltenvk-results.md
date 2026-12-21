@@ -732,3 +732,67 @@ Drift, teacher-forced 256 tokens after a 16k prompt, against 38afa93:
 `STRATA_VK_ATT_SPLITS=64 / 128` (decode attention over more workgroups, 9fd6a58): no gain at 25k (`--mtp 0` 35.8 / 36.7,
 `--mtp 1` 46.1 / 46.2 tok/s), so it stays off. Live (17 Dec, Ed): both boxes on 9fd6a58, the Mac with `STRATA_VK_MOE_G=1`.
 Next: Q8_0 dense GEMVs (~6 ms a token, 362 dispatches) and decode attention (~3 ms at 3k).
+
+## Mac perf round (branch `rdna4-perf-mac`, 21 Dec): the deltanet spv regression + the verify down fusion
+
+Phase 1B/2B of the rdna4-perf roadmap on the rebased base, M2 Max, the live env flags
+(`STRATA_VK_TILE2=1 STRATA_VK_MOE_G=1 STRATA_VK_GEMM_MMA=1 STRATA_VK_GEMV_MSL=1 STRATA_VK_ATTN_BUDGET=8388608`).
+Bench: `bench --ctx 131072 --k q8 --v q4 --chunk 4096 --cache-ram 8192 --mtp 0/1 --pp 512,2048,8192 --tg 64 --reps 2`;
+paired A/Bs interleaved (base / new / base / new / …) so drift and thermals cancel.
+
+### Phase 2B: the ~10% prefill regression was one kernel — `deltanet` (fixed, +11.6%)
+
+The rebased Mac prefill sat ~10% behind the old 5ca69863 binary (pp2048: 563 vs 629). `STRATA_PF_PROF=1` per-part
+timing put all of it in the `delta` part (the 30 deltanet layers), and a SKIP A/B put all of that in the scan kernel:
+
+| pp2048, µs (one 2048-token chunk, all 40 layers) | old 5ca69863 | rebased | rebased + fix |
+|---|---:|---:|---:|
+| `delta` part total | 1305 | 1684 | 1302 |
+| — the scan kernel alone (`SKIP=deltanet` delta) | 629 | 1007 | 626 |
+| everything else (pre/attn_proj/attn/post/moe/…) | 2053 | 2103 | 2102 |
+
+9f7d1327 (Intel Arc) generalised `deltanet.comp` with `NC`/`SGS` specialization constants — Intel needs NC=2/SGS=16 to
+avoid a SIMD32 register spill — but MoltenVK does not fold specialization constants: the MSL keeps them as runtime
+values and the per-lane chunk loop stops unrolling at compile time. Same semantics at the defaults (NC=4/SGS=32),
+60% slower codegen (+378 µs on a 2048-token prefill). Verified with `STRATA_VK_SPV_DIR`: the 5ca69863 `deltanet.spv`
+in the new binary restores the 629 µs scan exactly.
+
+Fix: two modules. `deltanet` — the defaults' module — goes back to the hardcoded source 5ca69863 shipped (recompiled
+with the current glslc; byte-differs from the old spv only in id numbering), and `deltanet_gen` — the generalised
+source, unchanged — serves every non-default `(nc, sgs)` (Intel Arc) through `delta_kernel`. Prefill, paired A/B
+(pp2048, tg128, mtp 1, three pairs): 563.2 / 563.2 / 563.5 → 628.9 / 628.5 / 629.3 tok/s, **+11.6%**, at the old
+binary's level (629–650); pp8192 545 → 606, pp512 353 → 443 (noisy both ways). The other prefill suspects were
+cleared: `TILE2=0` −8%, `GEMM_MMA=0` −12% — both kernels are wins, and `rms_norm`/`gemm_mma`/tile2 sources are
+unchanged or faster.
+
+### Phase 1B: two-token expert dedup is a dead end on this model; the verify win was the down fusion
+
+The 1.53× verify-of-2 figure predates `moe_gemv_g`. Current shape (`STRATA_MTP_PROF=1`, tg256, pp2048): draft
+2.8 ms, verify-of-2 34.4 ms — **1.40×** the 24.5 ms single-token step — rollback 0. Why reading each expert once
+for both tokens cannot be the headline win here:
+
+- The two verified tokens pick top-8 of 256 experts each; at anything near uniform routing they share ~0.25 of the
+  16 slots, so dedup saves only those reads — a few percent of the expert time.
+- The NT=2 dedup path (`STRATA_VK_MOE_G_DEDUP=1`) doubles the per-lane `yl` registers; re-measured on the current
+  build it is still clearly slower: mtp 1 decode 50.9 → 43.0 tok/s (tg64, pp2048).
+- Block-major ordering (ef79301b) already gives a shared expert's slots consecutive row blocks, so the L1 reuse a
+  fused kernel would add is largely there.
+- The tuning space is exhausted: `STRATA_VK_MOE_G_R` per type (IQ3_S/IQ4_XS/Q4_K), `STRATA_VK_MOE_G_WG` and
+  `STRATA_VK_GQ8` (the Q8_0 `gemv_q8m` shape) all sit at their defaults' local optimum (12 configs, mtp 0, tg32:
+  every deviation ≤ −1.5%, most −10 to −20%).
+
+What did land: `moe_down_g` — the fused down GEMV + per-token combine — was gated to `t == 1`, but the kernel already
+takes the token from `grid.y` (`tk`: per-token slots, router weights and output row). Dropping the gate fuses the
+verify step's down experts too: 40 `moe_combine` dispatches and the `ye` round-trip a layer disappear. The result is
+the same arithmetic the kernel documents (`moe_gemv_g` + `moe_combine` order), and empirically so: greedy `--mtp 1
+--temp 0` output is byte-identical to the pre-fix build at 160, 512 and ~3.5k prompt tokens (multi-chunk prefill).
+Paired A/B (tg128, pp2048, mtp 1, three pairs): 52.0 / 51.9 / 52.1 → 52.6 / 52.6 / 52.8 tok/s, **+1.2%** — small,
+consistent, every pair favouring the fix; mtp 0 decode unchanged (40.3 → 40.6, noise), as it must be: the fusion
+only touches t ≥ 2.
+
+### Greedy identity
+
+Base (the pre-fix build of this branch) vs fixed, `generate --mtp 1 --temp 0`, live flags: byte-identical generated
+text at 160 tokens (81.8% draft acceptance on a prose prompt), 512 tokens, and a ~3.5k-token prompt. The deltanet
+restoration is the old source verbatim; the down fusion matches the documented `moe_gemv_g` + `moe_combine` order.
+No state-layout change (format 2 untouched; the change is Vulkan-dispatch only).

@@ -76,6 +76,7 @@ const SPV: &[(&str, &[u8])] = &[
     ("conv_seq", include_bytes!("spv/conv_seq.spv")),
     ("conv_state", include_bytes!("spv/conv_state.spv")),
     ("deltanet", include_bytes!("spv/deltanet.spv")),
+    ("deltanet_gen", include_bytes!("spv/deltanet_gen.spv")),
     ("dequant", include_bytes!("spv/dequant.spv")),
     ("dflash2_conv", include_bytes!("spv/dflash2_conv.spv")),
     ("gemm_f", include_bytes!("spv/gemm_f.spv")),
@@ -1174,7 +1175,7 @@ impl Inner {
                     vk::SpecializationMapEntry::default().constant_id(13).offset(4 * n + 12).size(4)]).collect();
         let data: Vec<u8> = spec.iter().chain([&self.kv_k_mode, &self.kv_v_mode, &(self.wave64 as u32), &(self.rcp_d as u32)]).flat_map(|v| v.to_le_bytes()).collect();
         let si = vk::SpecializationInfo::default().map_entries(&entries).data(&data);
-        let sgs = if name == "deltanet" && spec.len() > 3 { spec[3] } else if name == "gemmi_mm" || name == "gemm_f_mm" { self.mm_sg } else { 32 };
+        let sgs = if (name == "deltanet" || name == "deltanet_gen") && spec.len() > 3 { spec[3] } else if name == "gemmi_mm" || name == "gemm_f_mm" { self.mm_sg } else { 32 };
         let mut sub = vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default().required_subgroup_size(sgs);
         let stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(m).name(c"main").specialization_info(&si);
         let stage = if self.wave64 { stage } else {
@@ -1608,6 +1609,14 @@ impl Vk {
     fn delta_spec(&self, snap_stride: usize, nc: u32, sgs: u32, strided: bool) -> Vec<u32> {
         if (nc, sgs) != (4, 32) { vec![0, snap_stride.max(1) as u32, nc, sgs] }
         else if strided && snap_stride > 1 { vec![0, snap_stride as u32] } else { vec![] }
+    }
+    /// Which deltanet module a (nc, sgs) runs. The defaults (NC 4, SGS 32 -- every device but Intel Arc) take
+    /// `deltanet`, whose per-lane chunks and rows are compile-time constants: MoltenVK does not fold the NC/SGS
+    /// specialization constants `deltanet_gen` carries, and its unrolled scan compiled from them ran ~60% slower on
+    /// the M2 Max (deltanet part of a 2048-token prefill: 1007us vs 629us). Intel Arc, whose NC 2 / SGS 16 avoid
+    /// the SIMD32 register spill, takes `deltanet_gen`, specialized as before.
+    fn delta_kernel(&self, nc: u32, sgs: u32) -> &'static str {
+        if (nc, sgs) != (4, 32) { "deltanet_gen" } else { "deltanet" }
     }
     fn delta_cfg(&self, dk: usize, dv: usize) -> anyhow::Result<(u32, u32, usize)> {
         let nc = self.0.delta_nc;
@@ -2506,7 +2515,7 @@ impl Backend for Vk {
     }
     fn deltanet_rows(&self, y: u64, tab: u64, states: &[u64], beta: u64, g: u64, o: u64, nk: usize, nv: usize, interleave: bool, dk: usize, dv: usize, scale: f32, ych: usize) -> anyhow::Result<()> {
         let (nc, sgs, rows) = self.delta_cfg(dk, dv)?;
-        self.run("deltanet", &self.delta_spec(1, nc, sgs, false), [nv, dv.div_ceil(8 * rows), states.len()], &[&y, &0u64, &beta, &g, &o, &0u64, &0u64, &0u64, &tab, &(nk as u32), &(nv as u32),
+        self.run(self.delta_kernel(nc, sgs), &self.delta_spec(1, nc, sgs, false), [nv, dv.div_ceil(8 * rows), states.len()], &[&y, &0u64, &beta, &g, &o, &0u64, &0u64, &0u64, &tab, &(nk as u32), &(nv as u32),
             &(interleave as u32), &(dk as u32), &(dv as u32), &scale, &1u32, &(ych as u32), &0u32])
     }
     fn deltanet(&self, y: u64, s: u64, beta: u64, g: u64, dt_bias: u64, a: u64, o: u64, nk: usize, nv: usize, interleave: bool, dk: usize, dv: usize, scale: f32, t: usize, ych: usize, snap: u64, nsnap: usize) -> anyhow::Result<()> {
@@ -2516,7 +2525,7 @@ impl Backend for Vk {
     fn deltanet_strided(&self, y: u64, s: u64, beta: u64, g: u64, dt_bias: u64, a: u64, o: u64, nk: usize, nv: usize, interleave: bool, dk: usize, dv: usize, scale: f32, t: usize, ych: usize, snap: u64, nsnap: usize, snap_stride: usize) -> anyhow::Result<()> {
         let (nc, sgs, rows) = self.delta_cfg(dk, dv)?;  // rows: state rows per workgroup / 8, as before
         let spec = self.delta_spec(snap_stride, nc, sgs, true);
-        self.run("deltanet", &spec, [nv, dv.div_ceil(8 * rows), 1], &[&y, &s, &beta, &g, &o, &snap, &dt_bias, &a, &0u64, &(nk as u32), &(nv as u32),
+        self.run(self.delta_kernel(nc, sgs), &spec, [nv, dv.div_ceil(8 * rows), 1], &[&y, &s, &beta, &g, &o, &snap, &dt_bias, &a, &0u64, &(nk as u32), &(nv as u32),
             &(interleave as u32), &(dk as u32), &(dv as u32), &scale, &(t as u32), &(ych as u32), &(nsnap as u32)])
     }
     fn conv_seq(&self, qkv: u64, state: u64, w: u64, y: u64, ch: usize, kw: usize, t: usize, snap: u64, nsnap: usize) -> anyhow::Result<()> {
@@ -2682,13 +2691,15 @@ impl Backend for Vk {
     }
     fn moe_down_combine(&self, ty: GgmlType, rows: usize, cols: usize, w: u64, stride: usize, slots: u64, k: usize, h: u64, ye: u64, xq: u64,
                         x: u64, wh: u64, sh: u64, sg: u64, mb: u64, y_off: usize, step: u64, t: usize) -> anyhow::Result<()> {
-        if let Some((spec, rps)) = self.moe_g_spec(ty, cols, 1, h).filter(|_| t == 1 && mb == 0 && k <= 32 && moe_g_fuse()) {
-            // moe_down_g: k subgroups a workgroup (constant 7), one per slot.
+        if let Some((spec, rps)) = self.moe_g_spec(ty, cols, 1, h).filter(|_| mb == 0 && k <= 32 && moe_g_fuse()) {
+            // moe_down_g: k subgroups a workgroup (constant 7), one per slot; grid.y is the token, and the kernel takes
+            // each token's slots, router weights and output row by tk, so a verify of two (or more) fuses the down GEMV
+            // and the combine per token instead of paying a moe_gemv pass plus a moe_combine dispatch per layer.
             let spec = [&spec[..7], &[32 * k as u32], &spec[8..]].concat();
             return self.run("moe_down_g", &spec, [rows.div_ceil(rps), t, 1], &[&w, &slots, &h, &x, &wh, &sh, &sg, &(stride as u64),
                 &(rows as u32), &(cols as u32), &(k as u32)]);
         }
-        if t > 1 || xq == 0 || cols % 256 != 0 || k > 32 || self.moe_g_spec(ty, cols, t, h).is_some() {  // t > 1 deduplicates shared experts across tokens in moe_gemv
+        if t > 1 || xq == 0 || cols % 256 != 0 || k > 32 || self.moe_g_spec(ty, cols, t, h).is_some() {  // a verify whose down experts moe_down_g does not take (or with dedup on: moe_gemv groups the shared experts of the tokens)
             self.moe_gemv_nm(ty, rows, cols, w, stride, slots, t * k, h, cols, 1, ye, None, xq, t)?;
             return self.moe_combine(x, ye, wh, k, sh, sg, mb, y_off, step, slots, rows, t);
         }

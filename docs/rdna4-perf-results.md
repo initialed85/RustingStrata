@@ -109,3 +109,28 @@ enable STRATA_PARALLEL_MTP for 4-way serving; for a single busy session prefer
 - **q8-V VRAM fit depends on KV placement.** Delta = V row 288->544 B/token/layer = +256 B/token -> 1.28 GiB (1.41 if the 11th recurrent-mask attn layer allocates) across 4 slots @ ctx 131072. (a) GPU-resident KV (no STRATA_KV_HOST): does NOT fit — 544 MiB free at --vram-margin 64, would have to steal from the 10916 MiB expert arena -> prefill regression; dead as a pure config change. (b) Current dev/prod config (STRATA_KV_HOST=all): KV in host RAM, VRAM delta ~0 (a 68 MiB q8 V fits the existing V staging buffer, gpu_model.rs:1928-1934); costs move to host RAM (+1.28-1.41 GiB pinned) + per-chunk staging H2D (+160-184 MiB/chunk at 64k ~ +7-9ms/chunk, ~0.6%, partially offsets, nowhere near cancels).
 - **Non-VRAM costs (Ed's call):** breaks bit-identity vs q4-V runs; /v1/state handoff compat (state files carry V rows — both boxes must flip together); q8 V is strictly HIGHER fidelity than q4 (quality up, not down).
 - **moe_copy verdict: real cost, structural, NOT a cheap win.** prefill.rs:1454 per-expert-group H2D (g.htod) of non-resident MoE experts via `beside`; 253-262ms/chunk steady (~18.5%), 362-392ms first cold chunk. Arena holds 7262/10240 experts (10916 MiB, ~1.50 MiB/expert); every chunk touches ~all 256 experts/layer -> ~75 non-resident/layer x 40 MoE layers x 1.5 MiB ~ 4.5-5.4 GB/chunk / ~17-21 GB/s pinned H2D ~ 260ms (arithmetic matches). It is the 19.4 GiB model on a 16 GiB card: the ~30% of experts that don't fit re-stream every chunk (residency thrashes). Already overlapped with compute. Mitigations are weight/config decisions (bigger arena = steal from tight KV/scratch; smaller expert quant; fewer slots), not a kernel fix.
+
+### Phase 1B/2B result (branch `rdna4-perf-mac`, 21 Dec; detail in `macos-moltenvk-results.md`)
+
+The ~10% prefill gap was **not** rms_norm/tile2/gemm_mma — those are wins (`TILE2=0` −8%, `GEMM_MMA=0` −12%). It was
+the `deltanet` scan kernel: 9f7d1327's NC/SGS specialization constants (for Intel Arc) do not fold under MoltenVK and
+cost the scan's compile-time unrolling — 629 → 1007 µs on a 2048-token prefill. Fix: `deltanet` back to the
+hardcoded source for the defaults (NC=4/SGS=32, every device but Intel), `deltanet_gen` (generalized, unchanged)
+for Intel. Phase 1B's two-token expert dedup was measured and ruled out: the verified tokens share ~0.25 of 16
+expert slots (top-8/256), the NT=2 dedup kernel is 15% slower (register pressure), and R/WG/GQ8 tuning is at its
+local optimum; what landed instead is the verify down fusion (`moe_down_g` for t ≥ 2, dropping 40 `moe_combine`
+dispatches + the `ye` round-trip a layer, bit-identical).
+
+| mtp | pp | before (prefill / decode) | after (prefill / decode) |
+|---|---|---|---|
+| 1 | 512 | 352.8 / 46.3 | 443.4 / 57.0 |
+| 1 | 2048 | 573.3 / 51.0 | 641.9 / 54.8 (paired A/B tg128: 563.2 → 628.9 prefill, 52.0 → 52.7 decode) |
+| 1 | 8192 | 545.5 / 53.8 | 605.9 / 54.5 |
+| 0 | 2048 | 568.9 / 40.3 | 650.2 / 40.6 |
+| 0 | 8192 | 545.5 / 40.3* | 612.4 / 40.7 |
+
+(*the mtp 0 pp8192 baseline row reuses the mtp 1 prefill number; the paired mtp 0 tg128 A/B was not run — the
+fusion only touches t ≥ 2, and mtp 0 decode is unchanged within noise.) Greedy `--mtp 1 --temp 0` output is
+byte-identical to the pre-fix build at 160/512 tokens and a ~3.5k-token prompt. Prefill is back at the old
+5ca69863 binary's level (629–650 at pp2048); the remaining gap to MLX (818–868) is the known matrix-hardware
+ceiling (no cooperative-matrix exposure through Vulkan/MoltenVK outside the native MSL kernels).
