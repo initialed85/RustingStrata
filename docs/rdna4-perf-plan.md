@@ -3,15 +3,109 @@
 Status: **plan only, not started** (both GPUs are busy serving; edit/bench work waits for
 Ed's go-ahead).
 
-- Base commit: `5ca69863` (`vision-on-mac`), the commit both live servers run today.
-- Branch: `rdna4-perf` (branched from `vision-on-mac`).
-- Why this base: both Linux and macOS hand KV state files between servers, and
-  `state_file::Header` carries the build hash, KV types and weight identity. Starting
-  from the live commit keeps state handoff working while we iterate; every cutover
-  milestone must be built and rolled out to **both** boxes together (same commit, same
-  `--k q8 --v q4` flags).
+- Current live base: `5ca69863` (`vision-on-mac`), the commit both live servers run today.
+- Planning branch: `rdna4-perf` (branched from `vision-on-mac`; holds this plan only).
+- **Pre-flight target base: `origin/main` at `580833b7` (2026-12-21).** Phase 0.0 is a
+  mandatory rebase/reconcile onto mainline before any feature work: the fork is 10 days
+  and ~375 upstream commits behind, and upstream has landed overlapping features
+  (DFlash2, QSA/WMMA HIP kernels, Vulkan QSA skip, host KV, etc.). Feature work starts
+  from the reconciled base, not the stale `5ca69863` stack.
+- Why state compatibility still matters: both Linux and macOS hand KV state files
+  between servers, and `state_file::Header` carries the build hash, KV types and weight
+  identity. Every cutover milestone must be built and rolled out to **both** boxes
+  together (same commit, same `--k q8 --v q4` flags). The current 5ca69863 fork stack
+  remains the live rollback until a rebased build is green on both boxes.
 - Primary reference: `https://github.com/parth-thakre/exl3-rdna4-recipes` (cloned at
   `/tmp/exl3-rdna4-recipes` for reference, not part of this repo).
+
+## 0. Upstream drift and the rebase decision (2026-12-21)
+
+Measured against `origin` (fetch complete):
+
+- Merge-base with mainline: `ca1ec6f6` (`2026-12-11 15:54 +0100`), "Merge PR #364".
+- Upstream `origin/main`: `580833b7` (`2026-12-21 01:45 +0100`), "Add Muse Glimmer 1.5
+  30B inference, chat and serving". **375 upstream commits** since the merge-base.
+- Our fork branch `rdna4-perf` (and its live ancestor `vision-on-mac`): **54 commits**
+  since the merge-base (53 feature/perf/docs commits + this plan).
+- Local `main` is stale (527 behind `origin/main`); ignore it and work from
+  `origin/main`/`fork` refs.
+- File overlap: 23 files changed on both sides; `git merge-tree` already reports
+  content/binary conflicts in 18 files: `src/backend.rs`, `src/chat.rs`,
+  `src/gpu_model.rs`, `src/hip/mod.rs`, `src/main.rs`, `src/serve.rs`,
+  `src/testutil.rs`, `src/vulkan/mod.rs`, `src/vulkan/shaders/gemv_q.comp`,
+  `src/vulkan/shaders/rms_norm.comp`, and the rebuilt `src/vulkan/spv/*.spv` binaries
+  (`attn_prefill_tile`, `gemv_f`, `gemv_q`, `hc_mix`, `moe_route`, `qsa_select`,
+  `quant_xq`, `rms_norm`).
+- Upstream 134 commits touch our core files (`src/hip/mod.rs`, `src/cuda/kernels.cu`,
+  `src/vulkan/mod.rs`, `src/gpu_model.rs`). Growth: `gpu_model.rs` 5764→6377 lines,
+  `main.rs` 7903→9331, `serve.rs` 1722→2039, `hip/mod.rs` 3372→3603,
+  `cuda/kernels.cu` 8525→9501, `vulkan/mod.rs` 1967→2524, `backend.rs` 911→1090.
+- Upstream has independently landed **overlapping features**:
+  - DFlash/DFlash2 is now first-class upstream (`DFlashConfig`,
+    `convert_safetensors_dflash_to_gguf`, DFlash verify, DSpark, MiniCPM5, Muse Glimmer
+    1.5 30B with bundled DFlash2, Qwen4 n-gram batching/DFlash2 draft shortening in
+    `fd8db310`). Upstream still disables `--mtp` with `--parallel` (`resolve_flags` note)
+    and `--draft-model` is "Not with `--parallel`"; our Phase 1C batched spec decode
+    remains a real gap, but must be built against upstream's newer drafter code.
+  - AMD/HIP work: #414 HIP QSA prefill gather on gfx12 WMMA (f16/q8 KV, +10–18%, opt-in
+    `STRATA_QSA_GATHER_WMMA=1`), q8 KV gather, `gemvn` reading a warp's rows together
+    (`facbb04e`), hyper-connection GEMV fusions (`3bf04962`, `29db9b44`, `ffdbb6fe`),
+    int8 GEMM prefill writers (`c9bffc0a`), QSA decode select on the whole card
+    (`c7c51938`), `qsa_score_s` prefill, `hipHostMalloc` for `STRATA_KV_HOST`,
+    MTP head KV kept in VRAM under `STRATA_KV_HOST`, MTP head layer excluded from host
+    attention. Some of Phase 1A/2A will shrink after rebase.
+  - Vulkan: #548 QSA key-block skip in `attn_prefill.glsl` (our tile-shader skip
+    `b2626e1f` is a different kernel and still has no upstream equivalent in
+    `attn_prefill_tile.comp`), `--kv-host` flag / `STRATA_KV_HOST` (PR #465), nofp64
+    shaders under `src/vulkan/spv/*_nofp64.spv` (different layout from our
+    `spv_nofp64/`), fixed 32-lane subgroups for NVK, GPU topk rows, explicit MoE
+    handoff, plus big new models (Muse Glimmer, Nano, NemoChonk, DeepSeek host
+    prefill).
+  - Still fork-only (absent upstream): `/v1/state` handoff and
+    `src/gpu_model/state_file.rs` format-2 state files/state prefill/images,
+    `src/vision_remote.rs`, the Apple/MSL kernels (`gemm_mma`, `gemv_q8m`, `hc_down`,
+    `hc_upmix`), tile2 prefill, and our MTP QSA-cell/frequency-vocab/prof/adaptive
+    work.
+
+**Decision: rebase/reconcile onto mainline first (Phase 0.0), before any Phase 0–3
+work.** Continuing on the 10-day-old stack would duplicate upstream work and grow the
+conflict debt.
+
+Recommended shape (because our 53 commits are a mixed stacked history and upstream
+rewrote large parts of the same files):
+
+1. Freeze `origin/main` at `580833b7` for the exercise.
+2. Create a fresh integration branch from `580833b7` (e.g. `rdna4-perf-rebased`) and
+   replay only the still-needed fork work in clean feature groups, dropping things
+   upstream supersedes:
+   - **G1 KV state**: format-2 state files (`src/gpu_model/state_file.rs`), `/v1/state`
+     API, state prefill (incl. images), `src/vision_remote.rs` + remote vision serve,
+     `tools/kv_handoff_demo.py`; re-tessellate against upstream `serve.rs`/gpu_model
+     changes and upstream `--kv-host`.
+   - **G2 macOS/Vulkan**: MoltenVK/UMA portability, `spv_nofp64` reconciliation with
+     upstream `*_nofp64.spv`, Apple MMA/MSL kernels (`gemm_mma`, `gemv_q8m`, `hc_down`,
+     `hc_upmix`), tile2/gemm_f_dp2, Apple decode optimizations, tests/docs.
+   - **G3 MTP spec**: MTP QSA-cell attention, frequency-pruned draft vocab,
+     `STRATA_MTP_PROF`/adaptive depth.
+   - **G4 Diff 5ca69863 vs upstream and keep only still-needed fixes**: host-KV
+     staging V-prefix fix, VRAM-budget/HC GEMM scratch hold, qwen4 int8 WMMA prefill
+     writer/ROWS work not superseded, speed metrics counters, etc. Drop exact
+     duplicates (e.g. Vulkan QSA skip if covered by upstream/our tile shader needs,
+     old host-KV flag docs, stale docs).
+   - **G5**: plan/results docs.
+3. Alternative if grouped replay is too slow for the window: merge `origin/main` once
+   into a fresh branch off our stack, resolve the 18 conflicts once, build/test; same
+   upstream benefits, messier history. Do not rebase all 54 commits one by one unless
+   needed.
+4. Acceptance for Phase 0.0: resolved branch builds and tests clean; both boxes build
+   and run the rebased binary; Mac `gemm_mma`/MSL kernels still active; KV state handoff
+   roundtrip works both directions; document which upstream commits superseded each
+   dropped fork commit; keep `5ca69863` binaries/rollback ready. Re-baseline all numbers
+   after this because upstream changes decode/prefill paths and numeric drift rules.
+
+Likely cost: one focused pass through 18 overlapping conflict files (about a day),
+plus rebuilds/tests on both boxes — cheaper than running duplicate DFlash2/HIP/Vulkan
+work on the old base.
 
 ## 1. Objectives and success targets
 
@@ -167,10 +261,12 @@ Non-goals for this round:
 
 ## 4. Phased plan (highest impact first, dependency-respecting)
 
-### Phase 0 — Baseline capture + cheap no-code probes (blocks all edits)
+### Phase 0 — Rebased baseline capture + cheap no-code probes (after 0.0)
 
-Goal: freeze comparable numbers and run zero-code A/Bs so Phases 1/2 start with
-evidence, not assumptions. No repo changes to runtime code.
+Goal: on the reconciled `rdna4-perf-rebased` base, freeze comparable numbers and run
+zero-code A/Bs so Phases 1/2 start with evidence, not assumptions. No runtime edits.
+The measurements below taken on 5ca69863 remain the live baseline/rollback reference,
+but every target and probe is re-measured on the rebased build.
 
 - 0.1 Capture current prod baselines on both boxes: `/health`, `/metrics`, tmux/log
   samples over a quiet minute, binary sha, exact flags, VRAM, expert hit rate, state
@@ -206,6 +302,12 @@ evidence, not assumptions. No repo changes to runtime code.
   denominators; probes identify which paths are worth editing.
 
 ### Phase 1 — Decode: cheap multi-row verify + batched speculative decode (P0)
+
+Rebase note: upstream already landed several HIP decode/prefill improvements (WMMA
+QSA gather, `gemvn` warp rows, HC GEMV fusions, QSA whole-card selection) and newer
+draft/verify infrastructure (DFlash2, DSpark, multi-row decode attention for verify,
+exact sampled top-k verify). Re-measure on the rebased base before writing kernels:
+Phase 1A/1C target only the remaining gaps, not the old fork's gaps.
 
 This is the biggest needle and has three workstreams that can run concurrently
 (disjoint write sets), then integrate.
@@ -280,7 +382,7 @@ This is the biggest needle and has three workstreams that can run concurrently
 - Starting points: `src/gpu_model.rs` (`MtpHead`, `STRATA_SPEC_SNAP`, `STRATA_MTP_*`,
   adaptive depth), `src/main.rs` (CLI gates `--parallel`/`--mtp`),
   `src/serve.rs` (slot scheduling, `step_rows`/`step_batch`, state export/import),
-  `src/state_file.rs`, `docs/macos-moltenvk-results.md` "Why MTP and --parallel do
+  `src/gpu_model/state_file.rs`, `docs/macos-moltenvk-results.md` "Why MTP and --parallel do
   not mix".
 - Work:
   1. Design per-slot draft/verify state and batching: nt per step = active slots ×
@@ -298,8 +400,8 @@ This is the biggest needle and has three workstreams that can run concurrently
 - Acceptance: greedy identical; 4-slot decode +20–40% over no-MTP baseline (with 1A
   kernels; measure both with old/new kernels); no state handoff regression; no crash
   when slots come/go; same-commit cutover works on both boxes.
-- Files: `src/gpu_model.rs`, `src/main.rs`, `src/serve.rs`, `src/state_file.rs`,
-  tests/tools.
+- Files: `src/gpu_model.rs`, `src/main.rs`, `src/serve.rs`,
+  `src/gpu_model/state_file.rs`, tests/tools.
 
 **Phase 1 integration + paired cutover**
 
@@ -314,7 +416,10 @@ This is the biggest needle and has three workstreams that can run concurrently
 ### Phase 2 — Prefill (Linux long-context + Mac MoE/GEMM) — parallel tracks
 
 Profiling can start on whichever GPU frees first, but final tuning waits until
-Phase 1 kernels are integrated so profiles reflect the new decode path.
+Phase 1 kernels are integrated so profiles reflect the new decode path. Upstream
+#414 already added opt-in HIP WMMA QSA gather (`STRATA_QSA_GATHER_WMMA=1`, +10–18% on
+gfx12 per its commit message) and Vulkan QSA key-block skip; check those first and
+only add what remains after rebase.
 
 **2A — Linux long-context prefill profile + fixes**
 
@@ -367,44 +472,50 @@ Phase 1 kernels are integrated so profiles reflect the new decode path.
 - Files: `src/vulkan/mod.rs`, `src/vulkan/spv*`, `src/vulkan/msl/*`, possibly
   `src/gpu_model.rs`.
 
-### Phase 3 — DFlash2 for Qwen4 (offline experiment; promote only if it beats MTP)
+### Phase 3 — DFlash2 for Qwen4 (evaluate upstream support; promote only if it beats MTP)
 
-Starts CPU-only during Phase 1/2, GPU tests when both verify paths are cheap.
+Re-scoped after drift analysis: upstream now has DFlash/DFlash2 first-class
+(`convert_safetensors_dflash_to_gguf`, `DFlashConfig`, DFlash2 verify, DSpark,
+MiniCPM5, Muse Glimmer 1.5 30B, and Qwen4 DFlash2 draft shortening `fd8db310`). The old
+fork plan to add conversion/plumbing is largely done upstream, so this phase becomes
+"test and integrate upstream DFlash2 with the Qwen4 GGUF/our quant on both backends",
+plus the still-unique batched-parallel verify work.
 
-**3A — Conversion + config compatibility (CPU-only, no GPU)**
+**3A — Check upstream DFlash2 coverage for Qwen4 (CPU-only, no GPU)**
 
-- Acquire RadixArk/Qwen4-35B-A3B-Dflash2 safetensors (~790 MB BF16, block size 16)
-  into a scratch/models location; use in-tree `--draft-model` conversion to
-  `model-dflash-q4_0.gguf` (check all quant/convert options).
-- Validate `DFlashConfig` fields against our loader: target layer ids (Qwen4 exp /
-  hyper-connection tap requirement), hidden size, vocab, mask token, selector
-  rank/codebooks, dynamic conv kernel/group, sliding window, block size, RoPE, etc.
-  Use `src/raon/dflash.rs` CPU reference and tests; document any missing op/schema.
+- Confirm upstream `--draft-model` accepts RadixArk/Qwen4-35B-A3B-Dflash2 safetensors
+  (or its converted GGUF) for `qwen4exp`, including target layer ids/hc taps, selector,
+  dynamic conv, sliding window, block size, n-gram/PLE interaction. Inspect
+  `gguf.rs::convert_safetensors_dflash_to_gguf`, `DFlashConfig` and `fd8db310`; only
+  patch schema/tap gaps if present.
+- Download the RadixArk DFlash2 checkpoint (~790 MB BF16, block size 16) to a scratch
+  models location; let the built-in conversion produce `model-dflash-q4_0.gguf` (see
+  `STRATA_DFLASH_Q4/Q8`, `STRATA_DFLASH_BLOCK`, `STRATA_DFLASH_GATE`).
 - Check state/snapshot compatibility (`STRATA_SPEC_SNAP`, GDN replay needs under
-  `src/gpu_model.rs`, `state_file.rs`); draft model should not alter format-2 target
-  state, but verify.
+  `src/gpu_model.rs`, `src/gpu_model/state_file.rs`); the draft model should not alter
+  format-2 target state, but verify.
 
-**3B — Backend coverage for 16-row verify (only if 3A passes)**
+**3B — Backend coverage for block verify (only if 3A passes)**
 
-- Check all ops on HIP and Vulkan (dflash2_conv already exists in CUDA/HIP/Vulkan;
-  draft attention/selector/conv/MoE batched, QSA/GDN state rollback). Implement GDN
-  replay (verify from committed state, record post-projection inputs, replay
-  accepted prefix) if block verify would otherwise need costly per-token snapshots
-  — portable to both backends and also useful for deeper MTP.
+- Check ops on HIP and Vulkan (upstream `dflash2_conv`, draft attention/selector/conv/MoE
+  batched, QSA/GDN state rollback; upstream multi-row decode attention for speculative
+  verify may already cover attention). Implement GDN replay (verify from committed
+  state, record post-projection inputs, replay accepted prefix) if block verify would
+  otherwise need costly per-token snapshots — portable to both backends and also useful
+  for deeper MTP. Mac/MSL 16-row verify only if Phase 1B gains warrant it.
 
 **3C — Acceptance / throughput measurement (GPU)**
 
-- Linux solo `--parallel 1` first: `--draft-model <dflash-gguf>` vs `--mtp 1` vs
-  `--mtp 0` on the corpus (temp 1 live sampling AND greedy code/copy/prose);
-  record acceptance per draft token, effective tokens/step, verify cost, tok/s,
-  drift.
+- Linux solo `--parallel 1` first: `--draft-model <dflash>` vs `--mtp 1` vs `--mtp 0`
+  on the corpus (temp 1 live sampling AND greedy code/copy/prose); record acceptance
+  per draft token, effective tokens/step, verify cost, tok/s, drift.
 - Mac solo similarly (Vulkan/MSL).
-- Gate: promote only if it beats MTP 1 on the live-like temp-1 agentic workload
-  and is not much worse on prose; if acceptance < MTP or verify cost too high,
-  stop and document.
+- Gate: promote only if it beats MTP 1 on the live-like temp-1 agentic workload and is
+  not much worse on prose; if acceptance < MTP or verify cost too high, stop and
+  document. Remember our GGUF MTP head already accepts 73–92% live on Mac.
 
-**3D — If promoted:** integrate with 1C batched parallel verify (capped rows, e.g.
-16 total), run full paired bench and cutover; else park with findings.
+**3D — If promoted:** integrate with 1C batched parallel verify (capped rows, e.g. 16
+ total), run full paired bench and cutover; else park with findings.
 
 ### Phase 4 — Final tuning, docs, operational wrap
 
@@ -433,9 +544,10 @@ Starts CPU-only during Phase 1/2, GPU tests when both verify paths are cheap.
 
 | Subagent | Track / GPU | Scope / write set | Phase |
 |---|---|---|---|
+| `rebase-reconcile` | CPU-only / builds both boxes | fresh branch off `origin/main` 580833b7; replay fork feature groups G1–G5; resolve conflicts; own the rebased base | 0.0 first |
 | `hip-kernels` | Linux GPU | `src/cuda/kernels.cu`, `src/hip/mod.rs` (small-M WMMA + MoE collision; later GDN scan) | 1A then 2A |
 | `mac-kernels` | Mac GPU (ssh) | `src/vulkan/mod.rs`, `src/vulkan/spv*`, `src/vulkan/msl/*` (two-token experts/verify; later prefill expert/MSL) | 1B then 2B |
-| `spec-core` | CPU-only (Linux build; no GPU) | `src/gpu_model.rs`, `src/main.rs`, `src/serve.rs`, `src/state_file.rs` (MTP under parallel, spec state, state handoff) | 1C then 3B/3D |
+| `spec-core` | CPU-only (Linux build; no GPU) | `src/gpu_model.rs`, `src/main.rs`, `src/serve.rs`, `src/gpu_model/state_file.rs` (MTP under parallel, spec state, state handoff) | 1C then 3B/3D |
 | `dflash-convert` | CPU-only | offline model conversion, `src/weights.rs`/converter/tests for DFlash config (no runtime default changes) | 3A (starts during Phase 1/2) |
 | `linux-profiler` | Linux GPU (window) | profiling runs + results doc; read-only code unless dispatched | 2A (can be `hip-kernels` after 1A) |
 | `mac-profiler` | Mac GPU (window) | profiling runs + results doc | 2B (can be `mac-kernels` after 1B) |
@@ -448,9 +560,11 @@ without explicit merge sequencing.
 
 ### Wall-clock schedule (once GPUs are free)
 
-1. **Prep (no GPU):** Phase 0 scripts/corpus, read current docs/logs, prep worktree
-   branches; start `dflash-convert` 3A on CPU anytime.
-2. **Window 1 — Phase 0 probes + Phase 1 implementation/tests:**
+1. **Prep (no GPU):** Phase 0.0 rebase/reconcile onto `origin/main` 580833b7 first
+   (`rebase-reconcile`), then Phase 0 scripts/corpus and worktree branches off the
+   rebased base; `dflash-convert`-equivalent 3A checks can run on CPU in parallel
+   after the base builds.
+2. **Window 1 — Rebased baseline + Phase 0 probes + Phase 1 implementation/tests:**
    - Run Linux zero-code probes (`hip-kernels`, short) and Mac zero-code probes
      (`mac-kernels`, short) sequentially per machine, in parallel across machines.
    - Then `hip-kernels` builds/benchmarks 1A on Linux GPU while `mac-kernels`
@@ -533,15 +647,21 @@ without explicit merge sequencing.
 - **GPU access / production traffic**: wait for Ed's go; schedule benchmark windows
   around live sessions; keep dev servers on spare ports and never kill live slots
   without coordination.
+- **Rebase conflict/port risk**: Phase 0.0 touches 18 conflicting files, including
+  rebuilt Vulkan SPIR-V binaries and large `gpu_model.rs`/`main.rs`/`serve.rs`
+  rewrites upstream; Mac MSL/tile2/gemm_mma and KV state handoff are fork-only and
+  must be re-tested against upstream's newer backend. Upstream may keep moving while
+  we work: freeze target `580833b7` for the rebase and re-check before final cutover.
 - **Reference clone**: `/tmp/exl3-rdna4-recipes` is transient; cite findings and
   links in docs rather than depending on it.
 
 ## 9. Immediate next actions when Ed says go
 
-1. Start `dflash-convert` (CPU-only) on Phase 3A in an isolated worktree; no GPU
-   needed while waiting.
-2. Once Linux/Mac GPUs are free: run Phase 0 probes per machine
-   (`hip-kernels` + `mac-kernels`), capture baselines in results doc; decide
-   whether `STRATA_BATCH_MIN` / chunk changes give free wins.
-3. Kick off Phase 1A/1B/1C in parallel subagents on isolated worktrees; merge and
-   paired-cutover after tests.
+1. Phase 0.0 first (CPU/builds): freeze upstream `580833b7`, create
+   `rdna4-perf-rebased` from it, replay fork feature groups G1–G5, drop superseded
+   commits, resolve the 18-file conflict set, test; this can start without GPU time.
+2. Once Linux/Mac GPUs are free: build/validate the rebased base on both boxes, run
+   Phase 0 probes per machine (`hip-kernels` + `mac-kernels`), capture new baselines
+   in the results doc; decide whether `STRATA_BATCH_MIN` / chunk changes give free wins.
+3. Kick off Phase 1A/1B/1C in parallel subagents on isolated worktrees off the
+   rebased base; merge and paired-cutover after tests.
